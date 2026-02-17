@@ -1,0 +1,4032 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>Neon Knockout</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #050505;
+      overflow: hidden;
+      height: 100%;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      color: #b7ffd0;
+      user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      image-rendering: pixelated;
+      cursor: crosshair;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+
+(() => {
+  "use strict";
+
+  window.__nk_lastError = "";
+  window.addEventListener("error", (e)=>{ window.__nk_lastError = (e && e.message) ? String(e.message) : "Unknown error"; });
+  window.addEventListener("unhandledrejection", (e)=>{ window.__nk_lastError = (e && e.reason) ? String(e.reason) : "Promise rejected"; });
+
+
+  // ============================================================
+  // Initialization
+  // ============================================================
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  const bloomCanvas = document.createElement("canvas");
+  const bloomCtx = bloomCanvas.getContext("2d", { desynchronized: true });
+  // --- Fatal error guard: show an overlay instead of a silent black screen ---
+  let fatalErrorMsg = null;
+  window.addEventListener("error", (e) => {
+    fatalErrorMsg = (e && e.message) ? e.message : "Unknown error";
+    console.error(e.error || e);
+  });
+  function drawFatalError(){
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.85)";
+    ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle = "rgba(0,228,102,0.9)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(40,40,W-80,H-80);
+    ctx.fillStyle = "rgba(0,228,102,0.95)";
+    ctx.font = "20px monospace";
+    ctx.fillText("RUNTIME ERROR", 60, 80);
+    ctx.font = "14px monospace";
+    const msg = String(fatalErrorMsg || "");
+    const words = msg.split(/\s+/);
+    let x = 60, y = 110, maxW = W-120;
+    let line = "";
+    for (const w of words){
+      const test = line ? (line + " " + w) : w;
+      if (ctx.measureText(test).width > maxW){
+        ctx.fillText(line, x, y);
+        y += 18;
+        line = w;
+      } else {
+        line = test;
+      }
+      if (y > H-60) break;
+    }
+    if (line && y <= H-60) ctx.fillText(line, x, y);
+    ctx.font = "12px monospace";
+    ctx.fillText("Open console for details. Fix the syntax/error and refresh.", 60, H-55);
+    ctx.restore();
+  }
+  const UA = navigator.userAgent || "";
+  const IS_FIREFOX = /firefox/i.test(UA);
+  const PERF = {
+    firefox: IS_FIREFOX,
+    // Firefox struggles with full-frame blur/filter passes in this game.
+    bloomEnabled: !IS_FIREFOX,
+    lowFx: IS_FIREFOX,
+    dprCap: IS_FIREFOX ? 1 : 2,
+    gridHoriz: IS_FIREFOX ? 20 : 28,
+    gridVert: IS_FIREFOX ? 16 : 24,
+    scanlineStep: IS_FIREFOX ? 3 : 2,
+    noiseDots: IS_FIREFOX ? 0 : 80
+  };
+
+  const DPR = Math.min(PERF.dprCap, window.devicePixelRatio || 1);
+
+  
+  function resolveCircleCircle(a, b){
+    if (!a.alive || !b.alive) return;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const rr = a.r + b.r;
+    const dist2 = dx*dx + dy*dy;
+    if (dist2 >= rr*rr || dist2 === 0) return;
+
+    const dist = Math.sqrt(dist2);
+    const nx = dx / dist;
+    const ny = dy / dist;
+
+    // Positional correction (split by mass)
+    const penetration = rr - dist;
+    const invA = 1 / (a.m || 1);
+    const invB = 1 / (b.m || 1);
+    const invSum = invA + invB;
+
+    const slop = 0.01;
+    const percent = 0.92; // strong so it doesn't feel sticky
+    const corr = Math.max(0, penetration - slop) * percent / invSum;
+
+    a.x -= nx * corr * invA;
+    a.y -= ny * corr * invA;
+    b.x += nx * corr * invB;
+    b.y += ny * corr * invB;
+
+    // Relative velocity along normal
+    const rvx = (b.vx - a.vx);
+    const rvy = (b.vy - a.vy);
+    const velAlongNormal = rvx*nx + rvy*ny;
+
+    // If separating, don't add impulse
+    if (velAlongNormal > 0) return;
+
+    // Restitution (pool-y)
+    const e = 0.90;
+    let j = -(1 + e) * velAlongNormal;
+    j = j / invSum;
+
+    const impX = j * nx;
+    const impY = j * ny;
+
+    a.vx -= impX * invA;
+    a.vy -= impY * invA;
+    b.vx += impX * invB;
+    b.vy += impY * invB;
+
+    // Tiny tangential damping to prevent "glue" without adding pull
+    const tx = -ny;
+    const ty = nx;
+    const velT = rvx*tx + rvy*ty;
+    const mu = 0.012;
+    const jt = -velT * mu;
+    a.vx -= jt * tx * invA;
+    a.vy -= jt * ty * invA;
+    b.vx += jt * tx * invB;
+    b.vy += jt * ty * invB;
+  }
+
+function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+
+  const FONT = "ui-monospace, Menlo, Consolas, monospace";
+  
+
+  function segIntersectsRect(x1,y1,x2,y2, r){
+    let t0 = 0, t1 = 1;
+    const dx = x2 - x1, dy = y2 - y1;
+    function clip(p,q){
+      if (p === 0) return q >= 0;
+      const t = q / p;
+      if (p < 0){ if (t > t1) return false; if (t > t0) t0 = t; }
+      else { if (t < t0) return false; if (t < t1) t1 = t; }
+      return true;
+    }
+    if (clip(-dx, x1 - r.x) && clip(dx, (r.x + r.w) - x1) && clip(-dy, y1 - r.y) && clip(dy, (r.y + r.h) - y1)){
+      return t1 > t0;
+    }
+    return false;
+  }
+
+  function segIntersectsCircle(x1,y1,x2,y2, c){
+    const vx = x2-x1, vy = y2-y1;
+    const wx = c.x-x1, wy = c.y-y1;
+    const vv = vx*vx + vy*vy;
+    let t = (vv>0) ? (wx*vx + wy*vy)/vv : 0;
+    t = clamp(t, 0, 1);
+    const px = x1 + vx*t, py = y1 + vy*t;
+    const dx = c.x - px, dy = c.y - py;
+    const rr = (c.r + 6);
+    return (dx*dx + dy*dy) <= rr*rr;
+  }
+
+function lerp(a, b, t){ return a + (b - a) * t; }
+  function smoothstep(t){ return t * t * (3 - 2 * t); }
+  function rand(min, max){ return min + Math.random() * (max - min); }
+  function now(){ return performance.now(); }
+  const TAU = Math.PI * 2;
+
+  // Colors / style
+  const COL_BG = "#020207";
+  const COL_NEON = "#00e466";
+  const COL_TEXT = "#e8fff6";
+  const COL_TEXT_DIM = "rgba(232,255,246,0.82)";
+  const COL_PANEL = "rgba(0,0,0,0.64)";
+  const COL_PANEL_EDGE = "rgba(0,228,102,0.62)";
+  const COL_ARENA_FILL = "#000000";
+
+  const TEAM_P1 = "rgba(0,170,84,0.97)";      // deeper neon green
+  const TEAM_P2 = "rgba(202,16,54,0.98)";      // deeper neon red
+
+  // Resize
+  let W = 0, H = 0;
+  function resize(){
+    W = Math.floor(window.innerWidth);
+    H = Math.floor(window.innerHeight);
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    bloomCanvas.width = W;
+    bloomCanvas.height = H;
+    canvas.style.width = W + "px";
+    canvas.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener("resize", resize, { passive: true });
+  resize();
+
+  // ============================================================
+  // Settings (persist during session)
+  // ============================================================
+  const settings = {
+    sound: true,
+    scanlines: true,
+    screenshake: true
+  };
+
+  // ============================================================
+  // Game Config (Custom Game / Quick Match)
+  // ============================================================
+  const config = {
+    players: 1,          // 1 | 2
+    mode: "KNOCKOUT",    // "KNOCKOUT" | "FOOTBALL" | "CURLING" | "HOCKEY"
+    difficulty: "NORMAL", // "EASY" | "NORMAL" | "HARD" (single-player only)
+    stage: "CLASSIC",   // "CLASSIC" | "BUMPER3" | "WALLS"
+    series: "BO3",      // "BO3" | "BO6" | "BO9"
+    speed: "1X"         // "1X" | "2X"
+  };
+  function isTwoPlayerMode(){ return config.players === 2; }
+  function isSinglePlayerMode(){ return config.players !== 2; }
+  function isKnockoutMode(){ return config.mode === "KNOCKOUT"; }
+  function isFootballMode(){ return config.mode === "FOOTBALL"; }
+  function isCurlingMode(){ return config.mode === "CURLING"; }
+  function isHockeyMode(){ return config.mode === "HOCKEY"; }
+  function usesPrivacyGate(){ return isTwoPlayerMode() && !isCurlingMode(); }
+  const SERIES_LOOKUP = Object.freeze({
+    BO3: { bestOf: 3, firstTo: 2 },
+    BO6: { bestOf: 6, firstTo: 3 },
+    BO9: { bestOf: 9, firstTo: 5 }
+  });
+  function seriesMeta(series=config.series){
+    return SERIES_LOOKUP[series] || SERIES_LOOKUP.BO3;
+  }
+  function speedMultiplier(){
+    return (config.speed === "2X") ? 2 : 1;
+  }
+  const DIFF = {
+    EASY:   { aimJitter: 70, distMin: 0.35, distMax: 0.70, steer: 0.14 },
+    NORMAL: { aimJitter: 40, distMin: 0.45, distMax: 0.85, steer: 0.18 },
+    HARD:   { aimJitter: 18, distMin: 0.55, distMax: 1.00, steer: 0.22 }
+  };
+
+  // ============================================================
+  // Audio (simple beeps)
+  // ============================================================
+  let audioCtx = null;
+  function ensureAudio(){
+    if (!settings.sound) return null;
+    if (!audioCtx){
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(()=>{});
+    return audioCtx;
+  }
+  function beep(freq=440, dur=0.06, type="sine", gain=0.05){
+    if (!settings.sound) return;
+    const ac = ensureAudio();
+    if (!ac) return;
+    const t0 = ac.currentTime;
+    const o = ac.createOscillator();
+    const g = ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t0);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g);
+    g.connect(ac.destination);
+    o.start(t0);
+    o.stop(t0 + dur + 0.02);
+  }
+  function clickSound(){ beep(880, 0.04, "square", 0.03); }
+  function impactSound(strength){
+    const f = clamp(220 + strength * 260, 200, 700);
+    beep(f, 0.05, "sawtooth", clamp(0.02 + strength * 0.06, 0.02, 0.09));
+  }
+  function winSound(){
+    beep(523.25, 0.07, "square", 0.04);
+    setTimeout(()=>beep(659.25,0.07,"square",0.04), 90);
+    setTimeout(()=>beep(783.99,0.09,"square",0.05), 190);
+  }
+  window.addEventListener("pointerdown", () => { ensureAudio(); }, { once: true });
+  window.addEventListener("touchstart", () => { ensureAudio(); }, { once: true, passive: true });
+
+  // ============================================================
+  // Game state management
+  // ============================================================
+  const State = Object.freeze({
+    MENU: "menu",
+    SETUP: "setup",
+    SETTINGS: "settings",
+    CREDITS: "credits",
+    GAME: "game",
+    PAUSE: "pause",
+    WIN: "win"
+  });
+  let state = State.MENU;
+
+  // Smooth transitions
+  let transition = { active:false, t:0, dur:260, from:State.MENU, to:State.MENU };
+  function goTo(newState){
+    if (transition.active) return;
+    if (newState === State.CREDITS){
+      creditsScrollY = 0;
+    }
+    transition.active = true;
+    transition.t = 0;
+    transition.from = state;
+    transition.to = newState;
+  }
+
+  // ============================================================
+  // UI Helpers / Buttons
+  // ============================================================
+  let setupScrollY = 0;
+  let setupScrollMax = 0;
+  let creditsScrollY = 0;
+  let creditsScrollMax = 0;
+
+  const ui = { buttons: [],
+    savedButtons: null,
+    pauseButtons: [], pressed: null };
+
+  function addButton(id, x, y, w, h, label, onClick, enabled=true, selected=false){
+    ui.buttons.push({ id, x, y, w, h, label, onClick, enabled, selected });
+  }
+  function pointInRect(px, py, r){
+    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+  }
+  // Rounded-rect helper.
+  // Supports BOTH signatures:
+  //   roundRect(ctx, x, y, w, h, r)   (preferred)
+  //   roundRect(x, y, w, h, r)        (legacy)  -> uses global ctx
+  function roundRect(c, x, y, w, h, r){
+    // If the first arg isn't a 2D context, assume legacy usage and shift args.
+    if (!c || typeof c.beginPath !== 'function'){
+      r = h; h = w; w = y; y = x; x = c; c = ctx;
+    }
+    r = Math.min(r ?? 0, w/2, h/2);
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+  function drawButton(b, mx, my){
+    const hovered = b.enabled && pointInRect(mx, my, b);
+    const pressed = (ui.pressed && ui.pressed.id === b.id);
+    const selected = !!b.selected;
+    const glow = selected ? 20 : (hovered ? 18 : 10);
+
+    ctx.save();
+    ctx.globalAlpha = b.enabled ? 1 : 0.22;
+
+    ctx.fillStyle = selected ? "rgba(12,54,34,0.62)" : "rgba(6,32,21,0.54)";
+    ctx.strokeStyle = selected ? "rgba(0,228,102,0.98)" : (hovered ? "rgba(0,228,102,0.95)" : "rgba(0,228,102,0.58)");
+    ctx.lineWidth = selected ? 3 : 2;
+
+    ctx.shadowColor = "rgba(0,228,102,0.75)";
+    ctx.shadowBlur = glow;
+
+    const r = 10;
+    roundRect(ctx, b.x, b.y, b.w, b.h, r);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+
+    ctx.strokeStyle = selected ? "rgba(0,228,102,0.62)" : (hovered ? "rgba(0,228,102,0.38)" : "rgba(0,228,102,0.24)");
+    ctx.lineWidth = 1;
+    roundRect(ctx, b.x + 3, b.y + 3, b.w - 6, b.h - 6, r - 3);
+    ctx.stroke();
+
+    ctx.fillStyle = hovered ? COL_NEON : COL_TEXT;
+    const btnFont = (String(b.label).length > 12) ? "600 15px ui-monospace, Menlo, Consolas, monospace" : "600 18px ui-monospace, Menlo, Consolas, monospace";
+    ctx.font = btnFont;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const dy = pressed ? 1.5 : 0;
+    ctx.shadowColor = "rgba(0,228,102,0.6)";
+    ctx.shadowBlur = hovered ? 10 : 6;
+    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + dy);
+
+    ctx.restore();
+  }
+  function drawPanel(x, y, w, h){
+    ctx.save();
+    ctx.fillStyle = COL_PANEL;
+    ctx.strokeStyle = COL_PANEL_EDGE;
+    ctx.lineWidth = 2;
+    ctx.shadowColor = "rgba(0,228,102,0.35)";
+    ctx.shadowBlur = 18;
+    roundRect(ctx, x, y, w, h, 14);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ============================================================
+  // Input handling
+  // ============================================================
+  const input = { x:0, y:0, down:false, justDown:false, justUp:false, pointerId:null };
+  const setupTouchScroll = { active:false, pointerId:null, startY:0, lastY:0, moved:false };
+  const creditsTouchScroll = { active:false, pointerId:null, startY:0, lastY:0, moved:false };
+
+  function canvasToWorld(e){
+    const rect = canvas.getBoundingClientRect();
+    return { x: (e.clientX - rect.left), y: (e.clientY - rect.top) };
+  }
+
+  function clearSetupTouchScroll(){
+    setupTouchScroll.active = false;
+    setupTouchScroll.pointerId = null;
+    setupTouchScroll.startY = 0;
+    setupTouchScroll.lastY = 0;
+    setupTouchScroll.moved = false;
+  }
+  function clearCreditsTouchScroll(){
+    creditsTouchScroll.active = false;
+    creditsTouchScroll.pointerId = null;
+    creditsTouchScroll.startY = 0;
+    creditsTouchScroll.lastY = 0;
+    creditsTouchScroll.moved = false;
+  }
+
+  function pointInSetupScrollArea(x, y){
+    if (state !== State.SETUP) return false;
+    const { viewX, viewY, viewW, viewH } = getSetupLayout();
+    return x >= viewX && x <= (viewX + viewW) && y >= viewY && y <= (viewY + viewH);
+  }
+  function pointInCreditsScrollArea(x, y){
+    if (state !== State.CREDITS) return false;
+    const { viewX, viewY, viewW, viewH } = getCreditsLayout();
+    return x >= viewX && x <= (viewX + viewW) && y >= viewY && y <= (viewY + viewH);
+  }
+
+  function isTouchLikePointer(e){
+    return !("pointerType" in e) || e.pointerType === "touch" || e.pointerType === "pen";
+  }
+
+  function handlePointerMove(e){
+    const p = canvasToWorld(e);
+    input.x = p.x;
+    input.y = p.y;
+
+    if (setupTouchScroll.active && state === State.SETUP && input.down && e.pointerId === setupTouchScroll.pointerId){
+      const dy = input.y - setupTouchScroll.lastY;
+      setupTouchScroll.lastY = input.y;
+
+      if (Math.abs(input.y - setupTouchScroll.startY) > 6){
+        setupTouchScroll.moved = true;
+        if (ui.pressed) ui.pressed = null;
+      }
+
+      if (setupScrollMax > 0 && dy !== 0){
+        const nextY = clamp(setupScrollY - dy, 0, setupScrollMax);
+        if (nextY !== setupScrollY){
+          setupScrollY = nextY;
+          buildSetupUI();
+        }
+      }
+    }
+    if (creditsTouchScroll.active && state === State.CREDITS && input.down && e.pointerId === creditsTouchScroll.pointerId){
+      const dy = input.y - creditsTouchScroll.lastY;
+      creditsTouchScroll.lastY = input.y;
+
+      if (Math.abs(input.y - creditsTouchScroll.startY) > 6){
+        creditsTouchScroll.moved = true;
+        if (ui.pressed) ui.pressed = null;
+      }
+
+      if (creditsScrollMax > 0 && dy !== 0){
+        const nextY = clamp(creditsScrollY - dy, 0, creditsScrollMax);
+        if (nextY !== creditsScrollY){
+          creditsScrollY = nextY;
+        }
+      }
+    }
+  }
+
+  function handlePointerDown(e){
+    const p = canvasToWorld(e);
+    input.x = p.x;
+    input.y = p.y;
+    input.down = true;
+    input.justDown = true;
+    input.pointerId = e.pointerId;
+    canvas.setPointerCapture?.(e.pointerId);
+
+    clearSetupTouchScroll();
+    clearCreditsTouchScroll();
+    if (isTouchLikePointer(e) && pointInSetupScrollArea(input.x, input.y) && setupScrollMax > 0){
+      setupTouchScroll.active = true;
+      setupTouchScroll.pointerId = e.pointerId;
+      setupTouchScroll.startY = input.y;
+      setupTouchScroll.lastY = input.y;
+      setupTouchScroll.moved = false;
+    }
+    if (isTouchLikePointer(e) && pointInCreditsScrollArea(input.x, input.y) && creditsScrollMax > 0){
+      creditsTouchScroll.active = true;
+      creditsTouchScroll.pointerId = e.pointerId;
+      creditsTouchScroll.startY = input.y;
+      creditsTouchScroll.lastY = input.y;
+      creditsTouchScroll.moved = false;
+    }
+
+    // While gate is active, treat tap as gate-dismiss input only.
+    if (state === State.GAME && usesPrivacyGate() && game.gate !== 0){
+      ui.pressed = null;
+      return;
+    }
+
+    // UI press
+    ui.pressed = null;
+    const __btns = getActiveButtons();
+    for (let i = __btns.length - 1; i >= 0; i--){
+      const b = __btns[i];
+      if (b.enabled && pointInRect(input.x, input.y, b)){
+        ui.pressed = b;
+        break;
+      }
+    }
+  }
+
+  function handlePointerUp(e){
+    const p = canvasToWorld(e);
+    input.x = p.x;
+    input.y = p.y;
+    input.down = false;
+    input.justUp = true;
+    input.pointerId = null;
+    canvas.releasePointerCapture?.(e.pointerId);
+
+    const draggedSetup = (setupTouchScroll.active && e.pointerId === setupTouchScroll.pointerId && setupTouchScroll.moved);
+    const draggedCredits = (creditsTouchScroll.active && e.pointerId === creditsTouchScroll.pointerId && creditsTouchScroll.moved);
+    clearSetupTouchScroll();
+    clearCreditsTouchScroll();
+
+    if (state === State.GAME && usesPrivacyGate() && game.gate !== 0){
+      ui.pressed = null;
+      return;
+    }
+
+    if (draggedSetup || draggedCredits){
+      ui.pressed = null;
+      return;
+    }
+
+    if (ui.pressed){
+      const b = ui.pressed;
+      ui.pressed = null;
+      if (b.enabled && pointInRect(input.x, input.y, b)){
+        clickSound();
+        b.onClick();
+      }
+    }
+  }
+
+  function handlePointerCancel(e){
+    input.down = false;
+    input.justUp = false;
+    input.pointerId = null;
+    ui.pressed = null;
+    clearSetupTouchScroll();
+    clearCreditsTouchScroll();
+    canvas.releasePointerCapture?.(e.pointerId);
+  }
+
+  canvas.addEventListener("pointermove", handlePointerMove, { passive: true });
+  canvas.addEventListener("pointerdown", handlePointerDown);
+  canvas.addEventListener("pointerup", handlePointerUp);
+  canvas.addEventListener("pointercancel", handlePointerCancel);
+
+  // Fallback touch wiring for older browsers without Pointer Events.
+  if (!("PointerEvent" in window)){
+    const asTouchEvent = (t) => ({ clientX: t.clientX, clientY: t.clientY, pointerId: 1, pointerType: "touch" });
+    canvas.addEventListener("touchstart", (e) => {
+      if (!e.changedTouches || !e.changedTouches[0]) return;
+      handlePointerDown(asTouchEvent(e.changedTouches[0]));
+      e.preventDefault();
+    }, { passive: false });
+    canvas.addEventListener("touchmove", (e) => {
+      if (!e.changedTouches || !e.changedTouches[0]) return;
+      handlePointerMove(asTouchEvent(e.changedTouches[0]));
+      e.preventDefault();
+    }, { passive: false });
+    canvas.addEventListener("touchend", (e) => {
+      if (!e.changedTouches || !e.changedTouches[0]) return;
+      handlePointerUp(asTouchEvent(e.changedTouches[0]));
+      e.preventDefault();
+    }, { passive: false });
+    canvas.addEventListener("touchcancel", (e) => {
+      if (!e.changedTouches || !e.changedTouches[0]) return;
+      handlePointerCancel(asTouchEvent(e.changedTouches[0]));
+      e.preventDefault();
+    }, { passive: false });
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" || e.key === "p" || e.key === "P"){
+      if (state === State.GAME) pauseGame();
+      else if (state === State.PAUSE) resumeGame();
+      else if (state === State.SETTINGS){
+        if (settingsBackState === State.PAUSE){ state = State.PAUSE; ui.buttons = []; }
+        else { goTo(State.MENU); }
+      }
+      else if (state === State.WIN) goTo(State.MENU);
+      else if (state === State.CREDITS || state === State.SETUP) goTo(State.MENU);
+      e.preventDefault();
+    }
+    if (state === State.GAME && game.phase === "plan"){
+      if (e.key.toLowerCase() === "c"){
+        clearPlans();
+      }
+    }
+  }, { passive: false });
+
+  // ============================================================
+  // Physics
+  // ============================================================
+  function normalize(x,y){
+    const l = Math.hypot(x,y) || 1;
+    return { x: x/l, y: y/l, l };
+  }
+  function resolveCircleCollision(a, b){
+    // Pool-like collision for equal-mass discs:
+    // - strong overlap separation (prevents "wrap/orbit")
+    // - exchange/solve normal components (1D along collision normal)
+    // - light tangent friction (prevents endless sliding-around)
+    if (!a.alive || !b.alive) return;
+
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const rr = a.r + b.r;
+    const dist2 = dx*dx + dy*dy;
+    if (dist2 >= rr*rr || dist2 === 0) return;
+
+    const dist = Math.sqrt(dist2);
+    const nx = dx / dist;
+    const ny = dy / dist;
+
+    // --- 1) positional correction (separate hard, like pool balls)
+    const penetration = rr - dist;
+
+    // Strong correction + tiny slop to avoid jitter
+    const slop = 0.01;
+    const percent = 1.0; // maxed (we also iterate)
+    const corr = Math.max(0, penetration - slop) * percent * 0.5;
+
+    a.x -= nx * corr;
+    a.y -= ny * corr;
+    b.x += nx * corr;
+    b.y += ny * corr;
+
+    // --- 2) decompose velocities into normal/tangent
+    const tx = -ny, ty = nx;
+
+    const va_n = a.vx*nx + a.vy*ny;
+    const vb_n = b.vx*nx + b.vy*ny;
+    const va_t = a.vx*tx + a.vy*ty;
+    const vb_t = b.vx*tx + b.vy*ty;
+
+    // If already separating along normal, skip impulse
+    const relN = vb_n - va_n;
+    if (relN > 0) return;
+
+    // --- 3) pool-ish normal solve (equal mass 1D with restitution)
+    // e close to 1 => more "knock"; <1 => a bit of energy loss (feels less floaty)
+    const e = 0.92;
+    const va_n2 = (va_n + vb_n - e*(va_n - vb_n)) * 0.5;
+    const vb_n2 = (va_n + vb_n + e*(va_n - vb_n)) * 0.5;
+
+    // --- 4) tangent friction (limits wrap-around)
+    // We don't want "glue", just reduce tangential relative motion on contact.
+    const mu = 0.20; // stronger than before, but still not sticky
+    const relT = (vb_t - va_t);
+    const maxF = Math.abs(vb_n2 - va_n2) * mu;
+    let jt = clamp(-relT * 0.5, -maxF, maxF); // 0.5 = equal mass split
+
+    const va_t2 = va_t - jt;
+    const vb_t2 = vb_t + jt;
+
+    // --- 5) reconstruct velocities
+    a.vx = va_n2*nx + va_t2*tx;
+    a.vy = va_n2*ny + va_t2*ty;
+    b.vx = vb_n2*nx + vb_t2*tx;
+    b.vy = vb_n2*ny + vb_t2*ty;
+  }
+
+
+
+  function resolveCircleCollisionStatic(u, b){
+    const dx = u.x - b.x;
+    const dy = u.y - b.y;
+    const dist = Math.hypot(dx, dy);
+    const minDist = u.r + b.r;
+    if (dist <= 0 || dist >= minDist) return 0;
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const overlap = (minDist - dist);
+    u.x += nx * overlap;
+    u.y += ny * overlap;
+
+    const velN = u.vx * nx + u.vy * ny;
+    if (velN < 0){
+      const restitution = 0.85; // bumper-y
+      u.vx -= (1 + restitution) * velN * nx;
+      u.vy -= (1 + restitution) * velN * ny;
+    }
+    return Math.min(1, Math.abs(velN) / 240);
+  }
+
+  function resolveCircleRectCollision(u, r){
+    // Solid wall: circle vs axis-aligned rectangle (impassable)
+    const rx = r.x, ry = r.y, rw = r.w, rh = r.h;
+    const closestX = Math.max(rx, Math.min(u.x, rx + rw));
+    const closestY = Math.max(ry, Math.min(u.y, ry + rh));
+    let dx = u.x - closestX;
+    let dy = u.y - closestY;
+    const rad = u.r;
+    let dist2 = dx*dx + dy*dy;
+
+    if (dist2 === 0){
+      const left   = Math.abs(u.x - rx);
+      const right  = Math.abs((rx + rw) - u.x);
+      const top    = Math.abs(u.y - ry);
+      const bottom = Math.abs((ry + rh) - u.y);
+      const m = Math.min(left, right, top, bottom);
+      if (m === left){ dx=-1; dy=0; }
+      else if (m === right){ dx=1; dy=0; }
+      else if (m === top){ dx=0; dy=-1; }
+      else { dx=0; dy=1; }
+      dist2 = 1;
+    }
+
+    const dist = Math.sqrt(dist2);
+    if (dist >= rad) return 0;
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const overlap = (rad - dist);
+
+    u.x += nx * overlap;
+    u.y += ny * overlap;
+
+    const velN = u.vx * nx + u.vy * ny;
+    if (velN < 0){
+      const restitution = 0.35; // mild ricochet
+      u.vx -= (1 + restitution) * velN * nx;
+      u.vy -= (1 + restitution) * velN * ny;
+
+      const tx = -ny, ty = nx;
+      const velT = u.vx * tx + u.vy * ty;
+      const tangentialDamp = 0.06;
+      u.vx -= tangentialDamp * velT * tx;
+      u.vy -= tangentialDamp * velT * ty;
+    }
+    return Math.min(1, Math.abs(velN) / 260);
+  }
+
+  // ============================================================
+  // Gameplay model (plan -> execute)
+  // ============================================================
+  const game = {
+    match: 1,
+    playerWins: 0,
+    aiWins: 0,
+    seriesOver: false,
+    seriesWinner: null,
+
+    phase: "plan",   // plan | resolve | over
+    winner: null,
+
+    platform: { x: 0, y: 0, w: 740, h: 320 },
+
+    team1: [], // Player 1 units
+    team2: [], // Opposing units (AI or Player 2)
+
+    selected: -1,     // selected index in active planning team
+    maxMoveDist: 230, // scaled on reset
+    turnDur: 0.55,
+    turnT: 0,
+
+    impactShake: 0,
+
+    bumpers: [],
+    walls: [],
+    // Hotseat planning for two-player mode
+    planOwner: 1,      // 1 or 2
+    p1Ready: false,
+    handoff: false,    // overlay "pass device"
+    justSwapped: false, // for UI rebuild
+
+    // Multiplayer privacy gates
+    gate: 0,      // 0 none, 1 ready P1, 2 ready P2
+    gateMsg: "",
+    gateTeam: 1,
+    gateHold: 0,
+
+    // Football mode state
+    football: {
+      x: 0,
+      y: 0,
+      r: 4.2,
+      carrierTeam: 0,
+      carrierIndex: -1,
+      stealCooldown: 0
+    },
+
+    curling: {
+      shotsPerTeam: 4,
+      shotsTaken1: 0,
+      shotsTaken2: 0,
+      turnTeam: 1,
+      activeTeam: 0,
+      activeIndex: -1,
+      houseX: 0,
+      houseY: 0,
+      ring10: 0,
+      ring8: 0,
+      ring7: 0,
+      ring5: 0
+    },
+
+    hockey: {
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      r: 7.8,
+      m: 0.75,
+      alive: true
+    }
+  };
+
+  function beginPlayerGate(team, msg){
+    game.gate = team;
+    game.gateTeam = team;
+    game.gateMsg = msg || `PASS DEVICE TO PLAYER ${team}`;
+    game.gateHold = 0.12;
+    game.selected = -1;
+    ui.pressed = null;
+  }
+  function clearPlayerGate(){
+    game.gate = 0;
+    game.gateMsg = "";
+    game.gateTeam = 1;
+    game.gateHold = 0;
+  }
+  function beginNextMatch(){
+    game.match++;
+    resetMatch();
+    goTo(State.GAME);
+  }
+  function startFreshSeries(){
+    game.match = 1;
+    game.playerWins = 0;
+    game.aiWins = 0;
+    game.seriesOver = false;
+    game.seriesWinner = null;
+    resetMatch();
+    goTo(State.GAME);
+  }
+
+  function getActiveButtons(){ return (state===State.PAUSE) ? ui.pauseButtons : ui.buttons; }
+
+  function dispatchUIButton(px, py){
+    const btn = hitButton(getActiveButtons(), px, py);
+    if (btn && btn.enabled !== false && typeof btn.onClick === "function"){
+      btn.onClick();
+      return true;
+    }
+    return false;
+  }
+
+
+
+  const PHYS = {
+    friction: 0.9820,
+    minSpeed: 0.04,
+    maxMoveSpeed: 13.0
+  };
+
+  function unit(team, x, y, r){
+    return { team, x, y, vx:0, vy:0, r, m:1.0, alive:true, target:null };
+  }
+  function computeArenaScale(){
+    const minDim = Math.min(W, H);
+    const scaleByMin = minDim / 820;
+    const scaleByW = (W - 72) / 820;
+    const scaleByH = (H - 230) / 520; // leave room for HUD + buttons
+    return clamp(Math.min(scaleByMin, scaleByW, scaleByH), 0.58, 1.2);
+  }
+  function getArenaLayout(scale=computeArenaScale()){
+    const footballMode = isFootballMode();
+    const curlingMode = isCurlingMode();
+    const hockeyMode = isHockeyMode();
+    const fieldMode = footballMode || curlingMode || hockeyMode;
+    const circleStage = (!fieldMode && config.stage === "CIRCLE");
+    const plat = { x:0, y:0, w:0, h:0, cx:0, cy:0, radius:0, shape:"rect" };
+
+    if (fieldMode){
+      // Wide field-sport arena (east-west).
+      plat.w = Math.floor(clamp(W * 0.92, 520, W - 44));
+      plat.h = Math.floor(clamp(H * 0.46, 230, Math.min(430, H - 210)));
+      plat.x = Math.floor(W/2 - plat.w/2);
+      plat.y = Math.floor(H/2 - plat.h/2 + 26);
+      plat.cx = plat.x + plat.w/2;
+      plat.cy = plat.y + plat.h/2;
+      plat.radius = 0;
+      plat.shape = "rect";
+    } else if (circleStage){
+      const diam = Math.floor(560 * scale);
+      plat.w = diam;
+      plat.h = diam;
+      plat.x = Math.floor(W/2 - diam/2);
+      plat.y = Math.floor(H/2 - diam/2 + 10);
+      plat.cx = plat.x + diam/2;
+      plat.cy = plat.y + diam/2;
+      plat.radius = diam/2;
+      plat.shape = "circle";
+    } else {
+      plat.w = Math.floor(820 * scale);
+      plat.h = Math.floor(520 * scale);
+      plat.x = Math.floor(W/2 - plat.w/2);
+      plat.y = Math.floor(H/2 - plat.h/2 + 30);
+      plat.cx = plat.x + plat.w/2;
+      plat.cy = plat.y + plat.h/2;
+      plat.radius = 0;
+      plat.shape = "rect";
+    }
+    return { scale, footballMode, curlingMode, hockeyMode, fieldMode, circleStage, plat };
+  }
+  function rebuildStageObstacles(scale, fieldMode){
+    game.bumpers.length = 0;
+    game.walls.length = 0;
+    if (!fieldMode && config.stage === "BUMPER3"){
+      const br = Math.floor(26 * scale);
+      const bx = game.platform.x + game.platform.w * 0.50;
+      const bys = [0.28, 0.50, 0.72].map(p => game.platform.y + game.platform.h * p);
+      for (const by of bys) game.bumpers.push({ x: bx, y: by, r: br });
+    } else if (!fieldMode && config.stage === "WALLS"){
+      const t = Math.floor(28 * scale);
+      const midW = Math.floor(46 * scale);
+      const midH = Math.floor(game.platform.h * 0.34);
+      const midX = Math.floor(game.platform.x + game.platform.w * 0.50 - midW/2);
+      const midY = Math.floor(game.platform.y + game.platform.h * 0.50 - midH/2);
+      game.walls.push({ x: midX, y: midY, w: midW, h: midH });
+
+      const nubW = Math.floor(game.platform.w * 0.26);
+      const nubH = t;
+      const nubX = Math.floor(game.platform.x + game.platform.w * 0.50 - nubW/2);
+      const topY = Math.floor(game.platform.y);
+      const botY = Math.floor(game.platform.y + game.platform.h - nubH);
+      game.walls.push({ x: nubX, y: topY, w: nubW, h: nubH });
+      game.walls.push({ x: nubX, y: botY, w: nubW, h: nubH });
+    }
+  }
+  function mapPointBetweenPlatforms(x, y, from, to){
+    const nx = (from && from.w > 0) ? (x - from.x) / from.w : 0.5;
+    const ny = (from && from.h > 0) ? (y - from.y) / from.h : 0.5;
+    return {
+      x: to.x + clamp(nx, -0.5, 1.5) * to.w,
+      y: to.y + clamp(ny, -0.5, 1.5) * to.h
+    };
+  }
+  function nudgeUnitOutOfWalls(u){
+    if (!game.walls || game.walls.length === 0) return;
+    for (const w of game.walls){
+      const ex0 = w.x - u.r - 4, ex1 = w.x + w.w + u.r + 4;
+      const ey0 = w.y - u.r - 4, ey1 = w.y + w.h + u.r + 4;
+      if (u.x < ex0 || u.x > ex1 || u.y < ey0 || u.y > ey1) continue;
+      const dl = Math.abs(u.x - ex0);
+      const dr = Math.abs(ex1 - u.x);
+      const dt = Math.abs(u.y - ey0);
+      const db = Math.abs(ey1 - u.y);
+      const m = Math.min(dl, dr, dt, db);
+      if (m === dl) u.x = ex0;
+      else if (m === dr) u.x = ex1;
+      else if (m === dt) u.y = ey0;
+      else u.y = ey1;
+    }
+  }
+  function reflowMatchLayoutOnResize(){
+    const oldPlat = {
+      x: game.platform.x, y: game.platform.y, w: game.platform.w, h: game.platform.h,
+      cx: game.platform.cx, cy: game.platform.cy, radius: game.platform.radius, shape: game.platform.shape
+    };
+    const layout = getArenaLayout();
+    const { scale, footballMode, curlingMode, hockeyMode, fieldMode } = layout;
+    Object.assign(game.platform, layout.plat);
+
+    const newR = fieldMode ? Math.floor(clamp(16 * scale, 12, 22)) : Math.floor(18 * scale);
+    game.maxMoveDist = (footballMode || hockeyMode) ? Math.floor(320 * scale) : curlingMode ? Math.floor(360 * scale) : Math.floor(280 * scale);
+
+    const all = [...game.team1, ...game.team2];
+    for (const u of all){
+      if (!u) continue;
+      const p = mapPointBetweenPlatforms(u.x, u.y, oldPlat, game.platform);
+      u.x = p.x;
+      u.y = p.y;
+      u.r = newR;
+      if (u.target){
+        const t = mapPointBetweenPlatforms(u.target.x, u.target.y, oldPlat, game.platform);
+        u.target.x = t.x;
+        u.target.y = t.y;
+      }
+      const clamped = clampPointToPlatformForUnit(u, u.x, u.y);
+      u.x = clamped.x;
+      u.y = clamped.y;
+      if (u.target){
+        const ct = clampPointToPlatformForUnit(u, u.target.x, u.target.y);
+        u.target.x = ct.x;
+        u.target.y = ct.y;
+      }
+    }
+
+    // Rebuild map features for new scale before final anti-overlap nudge.
+    rebuildStageObstacles(scale, fieldMode);
+    for (const u of all){
+      if (!u || !u.alive) continue;
+      nudgeUnitOutOfWalls(u);
+    }
+
+    game.football.r = footballMode ? 4.8 : 4.2;
+    const carrier = getFootballCarrierUnit();
+    if (carrier){
+      game.football.x = carrier.x;
+      game.football.y = carrier.y;
+    } else {
+      const bp = mapPointBetweenPlatforms(game.football.x, game.football.y, oldPlat, game.platform);
+      game.football.x = bp.x;
+      game.football.y = bp.y;
+    }
+
+    game.hockey.r = hockeyMode ? Math.floor(clamp(9.5 * scale, 6.5, 12.5)) : 7.8;
+    {
+      const hp = mapPointBetweenPlatforms(game.hockey.x, game.hockey.y, oldPlat, game.platform);
+      game.hockey.x = hp.x;
+      game.hockey.y = hp.y;
+      game.hockey.vx = clamp(game.hockey.vx, -16, 16);
+      game.hockey.vy = clamp(game.hockey.vy, -16, 16);
+      game.hockey.alive = true;
+    }
+
+    game.curling.houseX = game.platform.cx;
+    game.curling.houseY = game.platform.cy;
+    const baseR = Math.min(game.platform.h * 0.36, game.platform.w * 0.16);
+    game.curling.ring5 = baseR;
+    game.curling.ring7 = baseR * 0.76;
+    game.curling.ring8 = baseR * 0.54;
+    game.curling.ring10 = baseR * 0.30;
+  }
+  function resetMatch(){
+    const layout = getArenaLayout();
+    const { scale, footballMode, curlingMode, hockeyMode, fieldMode, circleStage } = layout;
+    Object.assign(game.platform, layout.plat);
+
+    const r = fieldMode ? Math.floor(clamp(16 * scale, 12, 22)) : Math.floor(18 * scale);
+    game.maxMoveDist = (footballMode || hockeyMode) ? Math.floor(320 * scale) : curlingMode ? Math.floor(360 * scale) : Math.floor(280 * scale);
+
+    game.team1.length = 0;
+    game.team2.length = 0;
+
+    const cx = game.platform.cx;
+    const cy = game.platform.cy;
+
+    let x1, x2;
+    if (fieldMode){
+      x1 = game.platform.x + game.platform.w * 0.22;
+      x2 = game.platform.x + game.platform.w * 0.78;
+    } else if (circleStage){
+      x1 = cx - game.platform.radius * 0.70;
+      x2 = cx + game.platform.radius * 0.70;
+    } else {
+      x1 = game.platform.x + game.platform.w * 0.24;
+      x2 = game.platform.x + game.platform.w * 0.76;
+    }
+
+    const spread = fieldMode ? Math.floor(game.platform.h * 0.26) : Math.floor((circleStage ? (game.platform.radius * 0.55) : (120 * scale)));
+    const ys = (footballMode || hockeyMode)
+      ? [cy - spread, cy, cy + spread]
+      : [cy - spread, cy - spread/2, cy, cy + spread/2, cy + spread];
+
+    if (footballMode || hockeyMode){
+      for (let i = 0; i < ys.length; i++){
+        game.team1.push(unit(1, x1, ys[i], r));
+        game.team2.push(unit(2, x2, ys[i], r));
+      }
+    } else if (!curlingMode){
+      for (let i = 0; i < ys.length; i++){
+        game.team1.push(unit(1, x1, ys[i], r));
+        game.team2.push(unit(2, x2, ys[i], r));
+      }
+    }
+
+    // Football object reset.
+    game.football.r = footballMode ? 4.8 : 4.2;
+    game.football.x = game.platform.cx;
+    game.football.y = game.platform.cy;
+    game.football.carrierTeam = 0;
+    game.football.carrierIndex = -1;
+    game.football.stealCooldown = 0;
+
+    // Hockey puck reset.
+    game.hockey.r = hockeyMode ? Math.floor(clamp(9.5 * scale, 6.5, 12.5)) : 7.8;
+    game.hockey.x = game.platform.cx;
+    game.hockey.y = game.platform.cy;
+    game.hockey.vx = 0;
+    game.hockey.vy = 0;
+    game.hockey.m = 0.75;
+    game.hockey.alive = true;
+
+    // Curling house reset.
+    game.curling.shotsTaken1 = 0;
+    game.curling.shotsTaken2 = 0;
+    game.curling.turnTeam = 1;
+    game.curling.activeTeam = 0;
+    game.curling.activeIndex = -1;
+    game.curling.houseX = game.platform.cx;
+    game.curling.houseY = game.platform.cy;
+    const baseR = Math.min(game.platform.h * 0.36, game.platform.w * 0.16);
+    game.curling.ring5 = baseR;
+    game.curling.ring7 = baseR * 0.76;
+    game.curling.ring8 = baseR * 0.54;
+    game.curling.ring10 = baseR * 0.30;
+    // Reveal/preview state
+    revealActive = false;
+    revealPending = false;
+    revealTimer = 0;
+
+
+    // Stage obstacles
+    rebuildStageObstacles(scale, fieldMode);
+
+    game.phase = "plan";
+    game.winner = null;
+    game.selected = -1;
+    game.turnT = 0;
+    game.impactShake = 0;
+
+    game.planOwner = 1;
+    game.p1Ready = false;
+    
+    game.justSwapped = false;
+
+    // Multiplayer privacy gate
+    clearPlayerGate();
+    if (usesPrivacyGate()){
+      beginPlayerGate(1, "PASS DEVICE TO PLAYER 1");
+    }
+
+    if (curlingMode){
+      spawnCurlingShot(1);
+    }
+
+    clearPlans(false);
+  }
+
+  function startNewGame(opts){
+    config.players = (opts && opts.players) || config.players;
+    config.mode = (opts && opts.mode) || config.mode;
+    config.difficulty = (opts && opts.difficulty) || config.difficulty;
+    config.stage = (opts && opts.stage) || config.stage;
+    config.series = (opts && opts.series) || config.series;
+    config.speed = (opts && opts.speed) || config.speed;
+    if (isFootballMode() || isCurlingMode() || isHockeyMode()){
+      // Field modes use dedicated maps.
+      config.stage = "CLASSIC";
+    }
+
+    game.match = 1;
+    game.playerWins = 0;
+    game.aiWins = 0;
+    game.seriesOver = false;
+    game.seriesWinner = null;
+    resetMatch();
+    goTo(State.GAME);
+  }
+
+  function clearPlans(playSound=true){
+    if (state !== State.GAME) return;
+    if (game.phase !== "plan") return;
+
+    if (isCurlingMode()){
+      const stone = getCurlingActiveStone();
+      if (stone) stone.target = null;
+      game.selected = -1;
+      if (playSound) beep(320, 0.035, "square", 0.03);
+      return;
+    }
+
+    if (isTwoPlayerMode()){
+      const team = (game.planOwner === 1) ? game.team1 : game.team2;
+      for (const u of team) u.target = null;
+      game.selected = -1;
+      if (playSound) beep(320, 0.035, "square", 0.03);
+      return;
+    }
+
+    // AI-like modes: clear player plans
+    for (const u of game.team1) u.target = null;
+    game.selected = -1;
+    if (playSound) beep(320, 0.035, "square", 0.03);
+  }
+
+  function isInsidePlatform(x, y){
+    const p = game.platform;
+    if (p.shape === "circle"){
+      const dx = x - p.cx, dy = y - p.cy;
+      const rr = (p.radius - 2);
+      return (dx*dx + dy*dy) <= (rr*rr);
+    }
+    return x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h;
+  }
+  function circleOverlapArea(r1, r2, d){
+    if (d >= r1 + r2) return 0;
+    if (d <= Math.abs(r1 - r2)){
+      const m = Math.min(r1, r2);
+      return Math.PI * m * m;
+    }
+    const x1 = clamp((d*d + r1*r1 - r2*r2) / (2 * d * r1), -1, 1);
+    const x2 = clamp((d*d + r2*r2 - r1*r1) / (2 * d * r2), -1, 1);
+    const a1 = r1*r1 * Math.acos(x1);
+    const a2 = r2*r2 * Math.acos(x2);
+    const a3 = 0.5 * Math.sqrt(
+      Math.max(0, (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+    );
+    return a1 + a2 - a3;
+  }
+  function circleRectOverlapArea(cx, cy, r, rx, ry, rw, rh){
+    // Numeric overlap between a circle and axis-aligned rectangle via Simpson integration.
+    const x1 = rx - cx;
+    const x2 = (rx + rw) - cx;
+    const y1 = ry - cy;
+    const y2 = (ry + rh) - cy;
+    const minX = Math.max(-r, x1);
+    const maxX = Math.min(r, x2);
+    if (maxX <= minX) return 0;
+
+    const slices = 36; // even number required for Simpson.
+    const dx = (maxX - minX) / slices;
+    const verticalOverlap = (x) => {
+      const yCap = Math.sqrt(Math.max(0, r*r - x*x));
+      const low = Math.max(y1, -yCap);
+      const high = Math.min(y2, yCap);
+      return Math.max(0, high - low);
+    };
+
+    let sum = verticalOverlap(minX) + verticalOverlap(maxX);
+    for (let i = 1; i < slices; i++){
+      const x = minX + i * dx;
+      sum += (i % 2 ? 4 : 2) * verticalOverlap(x);
+    }
+    return sum * dx / 3;
+  }
+  function isOnPlatform(u){
+    const p = game.platform;
+    const halfUnitArea = 0.5 * Math.PI * u.r * u.r;
+    if (p.shape === "circle"){
+      // Circle stage rule: only out when MORE than half the unit is outside.
+      const d = Math.hypot(u.x - p.cx, u.y - p.cy);
+      const insideArea = circleOverlapArea(u.r, p.radius, d);
+      return insideArea >= halfUnitArea;
+    }
+    // Knockout rectangle stages use the same "more than half outside = out" rule.
+    const insideArea = circleRectOverlapArea(u.x, u.y, u.r, p.x, p.y, p.w, p.h);
+    return insideArea >= halfUnitArea;
+  }
+  function getCurlingActiveStone(){
+    if (!isCurlingMode()) return null;
+    const c = game.curling;
+    if (c.activeTeam === 0 || c.activeIndex < 0) return null;
+    const team = (c.activeTeam === 1) ? game.team1 : game.team2;
+    return team[c.activeIndex] || null;
+  }
+  function spawnCurlingShot(team){
+    if (!isCurlingMode()) return null;
+    const c = game.curling;
+    if ((team === 1 && c.shotsTaken1 >= c.shotsPerTeam) || (team === 2 && c.shotsTaken2 >= c.shotsPerTeam)){
+      return null;
+    }
+    const arr = (team === 1) ? game.team1 : game.team2;
+    const shotIdx = (team === 1) ? c.shotsTaken1 : c.shotsTaken2;
+    const lane = (shotIdx - (c.shotsPerTeam - 1) * 0.5) * (game.platform.h * 0.08);
+    const x = (team === 1) ? (game.platform.x + game.platform.w * 0.12) : (game.platform.x + game.platform.w * 0.88);
+    const y = clamp(game.platform.cy + lane, game.platform.y + 24, game.platform.y + game.platform.h - 24);
+    const stone = unit(team, x, y, Math.floor(clamp(Math.min(game.platform.h, game.platform.w) * 0.030, 11, 20)));
+    arr.push(stone);
+    c.activeTeam = team;
+    c.activeIndex = arr.length - 1;
+    game.selected = (team === 1) ? c.activeIndex : -1;
+    return stone;
+  }
+  function curlingPointsForStone(u){
+    const c = game.curling;
+    const d = Math.hypot(u.x - c.houseX, u.y - c.houseY);
+    if (d <= c.ring10) return 10;
+    if (d <= c.ring8) return 8;
+    if (d <= c.ring7) return 7;
+    if (d <= c.ring5) return 5;
+    return 0;
+  }
+  function endCurlingRoundByScore(){
+    let s1 = 0, s2 = 0;
+    let nearest1 = Infinity, nearest2 = Infinity;
+    for (const u of game.team1){
+      const d = Math.hypot(u.x - game.curling.houseX, u.y - game.curling.houseY);
+      s1 += curlingPointsForStone(u);
+      if (d < nearest1) nearest1 = d;
+    }
+    for (const u of game.team2){
+      const d = Math.hypot(u.x - game.curling.houseX, u.y - game.curling.houseY);
+      s2 += curlingPointsForStone(u);
+      if (d < nearest2) nearest2 = d;
+    }
+    if (s1 > s2){ endRound("player"); return true; }
+    if (s2 > s1){ endRound("ai"); return true; }
+    if (nearest1 <= nearest2){ endRound("player"); return true; }
+    endRound("ai");
+    return true;
+  }
+  function advanceCurlingTurn(){
+    if (!isCurlingMode()) return false;
+    const c = game.curling;
+    for (const u of game.team1) u.target = null;
+    for (const u of game.team2) u.target = null;
+
+    if (c.turnTeam === 1) c.shotsTaken1++;
+    else c.shotsTaken2++;
+    c.activeTeam = 0;
+    c.activeIndex = -1;
+    game.selected = -1;
+    game.phase = "plan";
+    game.turnT = 0;
+
+    if (c.shotsTaken1 >= c.shotsPerTeam && c.shotsTaken2 >= c.shotsPerTeam){
+      return endCurlingRoundByScore();
+    }
+
+    c.turnTeam = (c.turnTeam === 1) ? 2 : 1;
+    if ((c.turnTeam === 1 && c.shotsTaken1 >= c.shotsPerTeam) ||
+        (c.turnTeam === 2 && c.shotsTaken2 >= c.shotsPerTeam)){
+      c.turnTeam = (c.turnTeam === 1) ? 2 : 1;
+    }
+    spawnCurlingShot(c.turnTeam);
+    return false;
+  }
+  function getFootballCarrierUnit(){
+    if (!isFootballMode()) return null;
+    const ft = game.football;
+    if (!ft || ft.carrierTeam === 0 || ft.carrierIndex < 0) return null;
+    const team = (ft.carrierTeam === 1) ? game.team1 : game.team2;
+    return team[ft.carrierIndex] || null;
+  }
+  function setFootballCarrier(unitOrNull){
+    const ft = game.football;
+    if (!ft) return;
+    if (!unitOrNull){
+      ft.carrierTeam = 0;
+      ft.carrierIndex = -1;
+      return;
+    }
+    const team = (unitOrNull.team === 1) ? game.team1 : game.team2;
+    const idx = team.indexOf(unitOrNull);
+    if (idx < 0){
+      ft.carrierTeam = 0;
+      ft.carrierIndex = -1;
+      return;
+    }
+    ft.carrierTeam = unitOrNull.team;
+    ft.carrierIndex = idx;
+    ft.x = unitOrNull.x;
+    ft.y = unitOrNull.y;
+  }
+  function footballEndZoneWidth(p=game.platform){
+    return p.w * 0.10;
+  }
+  function footballGoalLines(p=game.platform){
+    const ez = footballEndZoneWidth(p);
+    return { left: p.x + ez, right: p.x + p.w - ez, ez };
+  }
+  function hockeyGoalMouth(p=game.platform){
+    const mouthH = p.h * 0.34;
+    const top = p.cy - mouthH * 0.5;
+    const bottom = p.cy + mouthH * 0.5;
+    const depth = Math.max(8, Math.floor(p.w * 0.014));
+    return {
+      top, bottom, depth,
+      leftX: p.x + depth,
+      rightX: p.x + p.w - depth
+    };
+  }
+  function constrainFootballUnit(u){
+    const p = game.platform;
+    const m = u.r + 5;
+    const minX = p.x + m;
+    const maxX = p.x + p.w - m;
+    const minY = p.y + m;
+    const maxY = p.y + p.h - m;
+    if (u.x < minX){
+      u.x = minX;
+      if (u.vx < 0) u.vx *= -0.52;
+    } else if (u.x > maxX){
+      u.x = maxX;
+      if (u.vx > 0) u.vx *= -0.52;
+    }
+    if (u.y < minY){
+      u.y = minY;
+      if (u.vy < 0) u.vy *= -0.52;
+    } else if (u.y > maxY){
+      u.y = maxY;
+      if (u.vy > 0) u.vy *= -0.52;
+    }
+  }
+  function footballResolveStep(all, dt){
+    if (!isFootballMode()) return false;
+    const ft = game.football;
+    ft.stealCooldown = Math.max(0, ft.stealCooldown - dt);
+
+    let carrier = getFootballCarrierUnit();
+    if (carrier && !carrier.alive){
+      setFootballCarrier(null);
+      carrier = null;
+    }
+
+    if (!carrier){
+      let best = null;
+      let bestD2 = Infinity;
+      const rr = (ft.r + 6);
+      for (const u of all){
+        if (!u.alive) continue;
+        const dx = ft.x - u.x;
+        const dy = ft.y - u.y;
+        const d2 = dx*dx + dy*dy;
+        if (d2 <= (u.r + rr) * (u.r + rr) && d2 < bestD2){
+          bestD2 = d2;
+          best = u;
+        }
+      }
+      if (best){
+        setFootballCarrier(best);
+        ft.stealCooldown = 0.12;
+        beep(760, 0.035, "triangle", 0.028);
+        carrier = best;
+      }
+    }
+
+    if (carrier && ft.stealCooldown <= 0){
+      let thief = null;
+      let nearest = Infinity;
+      const foes = (carrier.team === 1) ? game.team2 : game.team1;
+      for (const o of foes){
+        if (!o.alive) continue;
+        const dx = o.x - carrier.x;
+        const dy = o.y - carrier.y;
+        const rr = o.r + carrier.r + 1.5;
+        const d2 = dx*dx + dy*dy;
+        if (d2 <= rr*rr && d2 < nearest){
+          nearest = d2;
+          thief = o;
+        }
+      }
+      if (thief){
+        setFootballCarrier(thief);
+        ft.stealCooldown = 0.14;
+        beep(520, 0.04, "square", 0.03);
+        carrier = thief;
+      }
+    }
+
+    if (carrier){
+      ft.x = carrier.x;
+      ft.y = carrier.y;
+      const p = game.platform;
+      const z = footballGoalLines(p);
+      if (carrier.team === 1 && carrier.x >= z.right){
+        endRound("player");
+        return true;
+      }
+      if (carrier.team === 2 && carrier.x <= z.left){
+        endRound("ai");
+        return true;
+      }
+    }
+    return false;
+  }
+  function hockeyResolveStep(all, dt){
+    if (!isHockeyMode()) return false;
+    const p = game.platform;
+    const hk = game.hockey;
+    const g = hockeyGoalMouth(p);
+    const simdt = dt * 60;
+
+    // Unit-to-puck collisions: players "shoot" by hitting the puck.
+    for (let it = 0; it < 3; it++){
+      for (const u of all){
+        if (!u.alive) continue;
+        resolveCircleCollision(u, hk);
+      }
+    }
+
+    // Integrate puck with mild damping so it glides.
+    hk.x += hk.vx * simdt;
+    hk.y += hk.vy * simdt;
+    hk.vx *= Math.pow(0.9915, Math.max(1, simdt * 0.5));
+    hk.vy *= Math.pow(0.9915, Math.max(1, simdt * 0.5));
+    if (Math.hypot(hk.vx, hk.vy) < 0.018){ hk.vx = 0; hk.vy = 0; }
+
+    // Top/bottom boards.
+    if (hk.y - hk.r < p.y){
+      hk.y = p.y + hk.r;
+      hk.vy = Math.abs(hk.vy) * 0.90;
+      beep(270, 0.02, "square", 0.018);
+    } else if (hk.y + hk.r > p.y + p.h){
+      hk.y = p.y + p.h - hk.r;
+      hk.vy = -Math.abs(hk.vy) * 0.90;
+      beep(270, 0.02, "square", 0.018);
+    }
+
+    const inGoalY = hk.y >= g.top && hk.y <= g.bottom;
+    // Left board / goal
+    if (hk.x - hk.r < p.x){
+      if (inGoalY){
+        endRound("ai");
+        return true;
+      }
+      hk.x = p.x + hk.r;
+      hk.vx = Math.abs(hk.vx) * 0.90;
+      beep(300, 0.02, "square", 0.02);
+    }
+    // Right board / goal
+    if (hk.x + hk.r > p.x + p.w){
+      if (inGoalY){
+        endRound("player");
+        return true;
+      }
+      hk.x = p.x + p.w - hk.r;
+      hk.vx = -Math.abs(hk.vx) * 0.90;
+      beep(300, 0.02, "square", 0.02);
+    }
+
+    // Goal-post feel: bounce off the board segments outside mouth.
+    if ((hk.x - hk.r) < g.leftX && !inGoalY){
+      hk.x = g.leftX + hk.r;
+      hk.vx = Math.abs(hk.vx) * 0.88;
+    } else if ((hk.x + hk.r) > g.rightX && !inGoalY){
+      hk.x = g.rightX - hk.r;
+      hk.vx = -Math.abs(hk.vx) * 0.88;
+    }
+
+    return false;
+  }
+  function aliveCount(arr){
+    let c = 0;
+    for (const u of arr) if (u.alive) c++;
+    return c;
+  }
+  function allPlansReadyFor(units){
+    for (const u of units){
+      if (u.alive && !u.target) return false;
+    }
+    return true;
+  }
+
+  function activePlanningTeam(){
+    if (isCurlingMode()){
+      return (game.curling.turnTeam === 1) ? game.team1 : game.team2;
+    }
+    if (isSinglePlayerMode()) return game.team1;
+    return (game.planOwner === 1) ? game.team1 : game.team2;
+  }
+
+  function clampPointToPlatformForUnit(u, x, y){
+    const margin = u.r + 6;
+    const p = game.platform;
+    if (p.shape === "circle"){
+      const dx = x - p.cx, dy = y - p.cy;
+      const d = Math.hypot(dx, dy) || 1;
+      const maxR = Math.max(0, p.radius - margin);
+      if (d > maxR){
+        const s = maxR / d;
+        x = p.cx + dx * s;
+        y = p.cy + dy * s;
+      }
+      return { x, y };
+    }
+    return {
+      x: clamp(x, p.x + margin, p.x + p.w - margin),
+      y: clamp(y, p.y + margin, p.y + p.h - margin)
+    };
+  }
+
+  function isInsideWallForUnit(u, x, y){
+    if (!game.walls || game.walls.length === 0) return false;
+    const pad = u.r + 4;
+    for (const w of game.walls){
+      if (x >= (w.x - pad) && x <= (w.x + w.w + pad) &&
+          y >= (w.y - pad) && y <= (w.y + w.h + pad)){
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function segmentBlockedByWallsForUnit(u, x1, y1, x2, y2){
+    if (!game.walls || game.walls.length === 0) return false;
+    const pad = u.r + 4;
+    for (const w of game.walls){
+      const ww = { x: w.x - pad, y: w.y - pad, w: w.w + pad*2, h: w.h + pad*2 };
+      if (segIntersectsRect(x1, y1, x2, y2, ww)) return true;
+    }
+    return false;
+  }
+
+  function segmentBlockedByBumpersForUnit(u, x1, y1, x2, y2){
+    if (!game.bumpers || game.bumpers.length === 0) return false;
+    for (const b of game.bumpers){
+      const bb = { x: b.x, y: b.y, r: b.r + u.r + 6 };
+      if (segIntersectsCircle(x1, y1, x2, y2, bb)) return true;
+    }
+    return false;
+  }
+  function isInsideBumperForUnit(u, x, y){
+    if (!game.bumpers || game.bumpers.length === 0) return false;
+    const pad = u.r + 6;
+    for (const b of game.bumpers){
+      const rr = b.r + pad;
+      const dx = x - b.x;
+      const dy = y - b.y;
+      if (dx*dx + dy*dy <= rr*rr) return true;
+    }
+    return false;
+  }
+
+  function findAIMoveTarget(u, tx, ty){
+    const desired = clampPointToPlatformForUnit(u, tx, ty);
+    const dx = desired.x - u.x;
+    const dy = desired.y - u.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1.5) return desired;
+
+    const baseA = Math.atan2(dy, dx);
+    const angleOffsets = [0, 0.18, -0.18, 0.35, -0.35, 0.55, -0.55, 0.8, -0.8, 1.05, -1.05];
+    const distScales = [1.0, 0.92, 0.82, 0.70, 0.56];
+    let best = null;
+    let bestScore = Infinity;
+
+    for (const da of angleOffsets){
+      for (const s of distScales){
+        let cx = u.x + Math.cos(baseA + da) * dist * s;
+        let cy = u.y + Math.sin(baseA + da) * dist * s;
+        const clamped = clampPointToPlatformForUnit(u, cx, cy);
+        cx = clamped.x; cy = clamped.y;
+
+        if (config.stage === "WALLS"){
+          if (isInsideWallForUnit(u, cx, cy)) continue;
+          if (segmentBlockedByWallsForUnit(u, u.x, u.y, cx, cy)) continue;
+        }
+        if (config.stage === "BUMPER3"){
+          if (isInsideBumperForUnit(u, cx, cy)) continue;
+          if (segmentBlockedByBumpersForUnit(u, u.x, u.y, cx, cy)) continue;
+        }
+
+        const score = Math.hypot(cx - desired.x, cy - desired.y) + Math.abs(da) * 140 + (1 - s) * 70;
+        if (score < bestScore){
+          bestScore = score;
+          best = { x: cx, y: cy };
+        }
+      }
+    }
+
+    if (best) return best;
+
+    if (config.stage === "WALLS"){
+      const p = game.platform;
+      const side = (u.x < p.cx) ? -1 : 1;
+      const safeX = clamp(p.cx + side * (p.w * 0.22), p.x + u.r + 6, p.x + p.w - u.r - 6);
+      const lanes = [p.y + p.h * 0.22, p.y + p.h * 0.78];
+      for (const ly of lanes){
+        const c = clampPointToPlatformForUnit(u, safeX, ly);
+        if (!segmentBlockedByWallsForUnit(u, u.x, u.y, c.x, c.y) && !isInsideWallForUnit(u, c.x, c.y)){
+          return c;
+        }
+      }
+      return clampPointToPlatformForUnit(u, safeX, u.y);
+    }
+
+    if (config.stage === "BUMPER3"){
+      const p = game.platform;
+      const safeX = clamp(desired.x, p.x + u.r + 6, p.x + p.w - u.r - 6);
+      const lanes = [p.y + p.h * 0.18, p.y + p.h * 0.34, p.y + p.h * 0.66, p.y + p.h * 0.82];
+      for (const ly of lanes){
+        const c = clampPointToPlatformForUnit(u, safeX, ly);
+        if (!isInsideBumperForUnit(u, c.x, c.y) && !segmentBlockedByBumpersForUnit(u, u.x, u.y, c.x, c.y)){
+          return c;
+        }
+      }
+    }
+
+    if (config.stage === "BUMPER3" && isInsideBumperForUnit(u, desired.x, desired.y)){
+      const p = game.platform;
+      const c = clampPointToPlatformForUnit(u, p.cx, desired.y);
+      if (!isInsideBumperForUnit(u, c.x, c.y)) return c;
+    }
+
+    return desired;
+  }
+
+  function aiPlanTargets(){
+    const diff = DIFF[config.difficulty] || DIFF.NORMAL;
+    if (isCurlingMode()){
+      if (game.curling.turnTeam !== 2) return;
+      let stone = getCurlingActiveStone();
+      if (!stone) stone = spawnCurlingShot(2);
+      if (!stone) return;
+
+      const c = game.curling;
+      let tx = c.houseX + rand(-diff.aimJitter * 0.45, diff.aimJitter * 0.45);
+      let ty = c.houseY + rand(-diff.aimJitter * 0.55, diff.aimJitter * 0.55);
+
+      // Bias AI toward slight left offset so it doesn't always stack dead-center.
+      tx -= game.platform.w * rand(0.02, 0.07);
+
+      let safe = clampPointToPlatformForUnit(stone, tx, ty);
+      // Keep AI curling throw distance bounded exactly like player input.
+      const adx = safe.x - stone.x;
+      const ady = safe.y - stone.y;
+      const adist = Math.hypot(adx, ady);
+      if (adist > game.maxMoveDist){
+        const n = normalize(adx, ady);
+        safe = clampPointToPlatformForUnit(
+          stone,
+          stone.x + n.x * game.maxMoveDist,
+          stone.y + n.y * game.maxMoveDist
+        );
+      }
+      stone.target = { x: safe.x, y: safe.y };
+      return;
+    }
+
+    if (isFootballMode()){
+      const p = game.platform;
+      const carrier = getFootballCarrierUnit();
+      for (const a of game.team2){
+        if (!a.alive){ a.target = null; continue; }
+
+        let tx = a.x;
+        let ty = a.y;
+
+        if (carrier && carrier.team === 2){
+          // Ball carrier runs to the left end zone; teammates screen nearby lanes.
+          if (a === carrier){
+            const z = footballGoalLines(p);
+            tx = p.x + z.ez * 0.50;
+            ty = clamp(a.y + rand(-p.h * 0.18, p.h * 0.18), p.y + a.r + 8, p.y + p.h - a.r - 8);
+          } else {
+            tx = carrier.x - p.w * 0.10 + rand(-26, 26);
+            ty = carrier.y + rand(-p.h * 0.20, p.h * 0.20);
+          }
+        } else if (carrier && carrier.team === 1){
+          // Chase the opponent ball carrier aggressively.
+          tx = carrier.x + rand(-diff.aimJitter * 0.35, diff.aimJitter * 0.35);
+          ty = carrier.y + rand(-diff.aimJitter * 0.50, diff.aimJitter * 0.50);
+        } else {
+          // Loose ball: converge to center ball position.
+          tx = game.football.x + rand(-diff.aimJitter * 0.45, diff.aimJitter * 0.45);
+          ty = game.football.y + rand(-diff.aimJitter * 0.45, diff.aimJitter * 0.45);
+        }
+
+        const safe = clampPointToPlatformForUnit(a, tx, ty);
+        a.target = { x: safe.x, y: safe.y };
+      }
+      return;
+    }
+    if (isHockeyMode()){
+      const p = game.platform;
+      const hk = game.hockey;
+      const goalX = p.x + 4;
+      const goalY = p.cy + rand(-p.h * 0.10, p.h * 0.10);
+      for (const a of game.team2){
+        if (!a.alive){ a.target = null; continue; }
+
+        // Line up behind the puck toward the left goal, then drive through.
+        const toGoal = normalize(goalX - hk.x, goalY - hk.y);
+        const chaseDist = (a.r + hk.r) + rand(24, 58);
+        let tx = hk.x - toGoal.x * chaseDist + rand(-20, 20);
+        let ty = hk.y - toGoal.y * chaseDist + rand(-26, 26);
+
+        // If far away, converge first for less erratic skating.
+        const puckD = Math.hypot(a.x - hk.x, a.y - hk.y);
+        if (puckD > p.w * 0.42){
+          tx = hk.x + rand(-p.w * 0.10, p.w * 0.06);
+          ty = hk.y + rand(-p.h * 0.20, p.h * 0.20);
+        }
+
+        const safe = clampPointToPlatformForUnit(a, tx, ty);
+        a.target = { x: safe.x, y: safe.y };
+      }
+      return;
+    }
+
+    const livingOpp = game.team1.filter(u => u.alive);
+    if (livingOpp.length === 0) return;
+
+    for (const a of game.team2){
+      if (!a.alive){ a.target = null; continue; }
+
+      // nearest opponent
+      let best = livingOpp[0];
+      let bestD = Infinity;
+      for (const p of livingOpp){
+        const d = (p.x - a.x)*(p.x - a.x) + (p.y - a.y)*(p.y - a.y);
+        if (d < bestD){ bestD = d; best = p; }
+      }
+
+      const dx = (best.x - a.x) + rand(-diff.aimJitter, diff.aimJitter);
+      const dy = (best.y - a.y) + rand(-diff.aimJitter, diff.aimJitter);
+      const n = normalize(dx, dy);
+
+      const dist = clamp(
+        game.maxMoveDist * rand(diff.distMin, diff.distMax),
+        game.maxMoveDist*0.25,
+        game.maxMoveDist
+      );
+
+      let tx = a.x + n.x * dist;
+      let ty = a.y + n.y * dist;
+
+      const margin = a.r + 6;
+      const p = game.platform;
+      if (p.shape === "circle"){
+        const dx2 = tx - p.cx, dy2 = ty - p.cy;
+        const d2 = Math.hypot(dx2, dy2) || 1;
+        const maxR = Math.max(0, (p.radius - margin));
+        if (d2 > maxR){
+          const s = maxR / d2;
+          tx = p.cx + dx2 * s;
+          ty = p.cy + dy2 * s;
+        }
+      } else {
+        tx = clamp(tx, p.x + margin, p.x + p.w - margin);
+        ty = clamp(ty, p.y + margin, p.y + p.h - margin);
+      }
+
+      const safe = findAIMoveTarget(a, tx, ty);
+      tx = safe.x;
+      ty = safe.y;
+
+      a.target = { x: tx, y: ty };
+    }
+  }
+
+  function beginResolve(){
+    if (game.phase !== "plan") return;
+
+    if (isCurlingMode()){
+      const stone = getCurlingActiveStone();
+      if (!stone || !stone.target) return;
+    } else if (isSinglePlayerMode()){
+      if (!allPlansReadyFor(game.team1)) return;
+      aiPlanTargets();
+    } else {
+      // Two-player mode: both teams must be planned.
+      if (!allPlansReadyFor(game.team1) || !allPlansReadyFor(game.team2)) return;
+    }
+
+    // Initialize velocities toward targets
+    const curlingResolve = isCurlingMode();
+    const frames = Math.max(1, game.turnDur * 60 * (curlingResolve ? 0.62 : 1));
+    const maxLaunchSpeed = PHYS.maxMoveSpeed * (curlingResolve ? 1.28 : 1);
+    const all = [...game.team1, ...game.team2];
+    for (const u of all){
+      if (!u.alive || !u.target){ u.vx = u.vy = 0; continue; }
+      const dx = u.target.x - u.x;
+      const dy = u.target.y - u.y;
+
+      let vx = dx / frames;
+      let vy = dy / frames;
+
+      const sp = Math.hypot(vx, vy);
+      if (sp > maxLaunchSpeed){
+        vx = vx / sp * maxLaunchSpeed;
+        vy = vy / sp * maxLaunchSpeed;
+      }
+      u.vx = vx;
+      u.vy = vy;
+    }
+
+    game.phase = "resolve";
+    game.turnT = 0;
+
+    beep(520, 0.06, "square", 0.04);
+  }
+
+  function endRound(winner){
+    game.phase = "over";
+    game.winner = winner;
+    if (winner === "player") game.playerWins++;
+    else game.aiWins++;
+    const meta = seriesMeta();
+    const p1SeriesWon = game.playerWins >= meta.firstTo;
+    const p2SeriesWon = game.aiWins >= meta.firstTo;
+    game.seriesOver = p1SeriesWon || p2SeriesWon;
+    game.seriesWinner = game.seriesOver ? (p1SeriesWon ? "player" : "ai") : null;
+
+    winSound();
+
+    setTimeout(() => {
+      if (state === State.GAME || state === State.PAUSE){
+        state = State.WIN;
+        ui.buttons = [];
+      }
+    }, 250);
+  }
+
+  // ============================================================
+  // ============================================================
+  // Pause System
+  // ============================================================
+  let paused = false;
+  let settingsBackState = null; // where Settings returns (MENU or PAUSE)
+  let revealTimer = 0;
+  let revealActive = false;
+  let revealPending = false;
+  const REVEAL_DURATION = 1.0;
+
+  function pauseGame(){
+    if (state !== State.GAME) return;
+    paused = true;
+    state = State.PAUSE;
+    buildPauseUI();
+  }
+
+  function resumeGame(){
+    if (state !== State.PAUSE) return;
+    paused = false;
+    ui.pauseButtons = [];
+    state = State.GAME;
+  }
+// Background: animated neon grid (no horizon line)
+  // ============================================================
+  let tStart = now();
+  function timeSec(){ return (now() - tStart) / 1000; }
+
+  function drawNeonGrid(t){
+    const horizon = H * 0.38; // used for perspective only (no visible line)
+    const gridTop = horizon;
+    const gridBottom = H + 120;
+
+    ctx.save();
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // Vignette
+    const g = ctx.createRadialGradient(W/2, H/2, 40, W/2, H/2, Math.max(W,H)*0.65);
+    g.addColorStop(0, "rgba(0,0,0,0)");
+    g.addColorStop(1, "rgba(0,0,0,0.65)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = 1.0;
+    const speed = 0.9;
+    const z = (t * speed) % 1;
+
+    // Horizontal lines (perspective)
+    const horizCount = PERF.gridHoriz;
+    for (let i = 0; i < horizCount; i++){
+      const p = (i + z) / horizCount;
+      const y = lerp(gridTop, gridBottom, p*p);
+      const alpha = clamp(0.44 - p*0.34, 0.08, 0.34);
+      ctx.strokeStyle = `rgba(0,228,102,${alpha})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+
+    // Vertical lines converging to center
+    const centerX = W/2;
+    const n = PERF.gridVert;
+    for (let i = -n; i <= n; i++){
+      const x0 = centerX + i * 38;
+      const x1 = centerX + i * 240;
+      ctx.strokeStyle = "rgba(0,228,102,0.22)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x0, gridBottom);
+      ctx.lineTo(x1, gridTop);
+      ctx.stroke();
+    }
+
+    // broad glow wash to intensify neon bloom
+    const ng = ctx.createLinearGradient(0, gridTop, 0, gridBottom);
+    ng.addColorStop(0, "rgba(0,228,102,0.00)");
+    ng.addColorStop(0.45, "rgba(0,228,102,0.04)");
+    ng.addColorStop(1, "rgba(0,228,102,0.12)");
+    ctx.fillStyle = ng;
+    ctx.fillRect(0, gridTop, W, gridBottom - gridTop);
+
+    ctx.restore();
+  }
+
+  // ============================================================
+  // CRT effects: scanlines + subtle noise
+  // ============================================================
+  function drawScanlines(t){
+    if (!settings.scanlines) return;
+
+    const hasArenaMask = (state === State.GAME || state === State.PAUSE) && game && game.platform;
+    const arena = hasArenaMask ? game.platform : null;
+    const maskPad = 2;
+
+    if (PERF.lowFx){
+      // Fast path for Firefox: one clip + cheap line pass, no random noise.
+      ctx.save();
+      if (arena){
+        ctx.beginPath();
+        ctx.rect(0, 0, W, H);
+        if (arena.shape === "circle"){
+          ctx.moveTo(arena.cx + arena.radius + maskPad, arena.cy);
+          ctx.arc(arena.cx, arena.cy, arena.radius + maskPad, 0, TAU);
+        } else {
+          ctx.rect(
+            arena.x - maskPad,
+            arena.y - maskPad,
+            arena.w + maskPad * 2,
+            arena.h + maskPad * 2
+          );
+        }
+        ctx.clip("evenodd");
+      }
+
+      ctx.globalCompositeOperation = "multiply";
+      ctx.globalAlpha = 0.20;
+      const lineH = PERF.scanlineStep;
+      const offset = Math.floor((t * 26) % lineH);
+      ctx.fillStyle = "rgba(0,0,0,0.58)";
+      for (let y = offset; y < H; y += lineH){
+        ctx.fillRect(0, y, W, 1);
+      }
+      ctx.restore();
+      return;
+    }
+
+    function drawOutsideArena(y){
+      if (!arena){
+        ctx.fillRect(0, y, W, 1);
+        return;
+      }
+
+      if (arena.shape === "circle"){
+        const rr = arena.radius + maskPad;
+        const dy = Math.abs(y - arena.cy);
+        if (dy >= rr){
+          ctx.fillRect(0, y, W, 1);
+          return;
+        }
+        const span = Math.sqrt(Math.max(0, rr * rr - dy * dy));
+        const left = clamp(arena.cx - span, 0, W);
+        const right = clamp(arena.cx + span, 0, W);
+        if (left > 0) ctx.fillRect(0, y, left, 1);
+        if (right < W) ctx.fillRect(right, y, W - right, 1);
+        return;
+      }
+
+      const top = arena.y - maskPad;
+      const bottom = arena.y + arena.h + maskPad;
+      if (y < top || y > bottom){
+        ctx.fillRect(0, y, W, 1);
+        return;
+      }
+      const left = clamp(arena.x - maskPad, 0, W);
+      const right = clamp(arena.x + arena.w + maskPad, 0, W);
+      if (left > 0) ctx.fillRect(0, y, left, 1);
+      if (right < W) ctx.fillRect(right, y, W - right, 1);
+    }
+
+    function pointInArena(x, y){
+      if (!arena) return false;
+      if (arena.shape === "circle"){
+        const dx = x - arena.cx, dy = y - arena.cy;
+        const rr = arena.radius + maskPad;
+        return (dx*dx + dy*dy) <= (rr*rr);
+      }
+      return x >= (arena.x - maskPad) && x <= (arena.x + arena.w + maskPad) &&
+             y >= (arena.y - maskPad) && y <= (arena.y + arena.h + maskPad);
+    }
+
+    ctx.save();
+    ctx.globalCompositeOperation = "multiply";
+    ctx.globalAlpha = 0.25;
+
+    const lineH = PERF.scanlineStep;
+    const offset = Math.floor((t * 40) % lineH);
+    ctx.fillStyle = "rgba(0,0,0,0.65)";
+    for (let y = offset; y < H; y += lineH){
+      drawOutsideArena(y);
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    ctx.globalAlpha = 0.06 + 0.03 * Math.sin(t * 6.2);
+    ctx.fillStyle = "rgba(0,228,102,0.12)";
+    const dots = PERF.noiseDots;
+    for (let i = 0; i < dots; i++){
+      const x = (Math.random() * W) | 0;
+      const y = (Math.random() * H) | 0;
+      if (pointInArena(x, y)) continue;
+      ctx.fillRect(x, y, 1, 1);
+    }
+    ctx.restore();
+  }
+
+  // ============================================================
+  // Titles / footer
+  // ============================================================
+  function drawTitle(y, text){
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const mainTitle = (text === "NEON KNOCKOUT");
+    ctx.font = mainTitle ? "900 58px ui-monospace, Menlo, Consolas, monospace" : "800 52px ui-monospace, Menlo, Consolas, monospace";
+
+    // Outer neon bloom
+    ctx.shadowColor = "rgba(0,228,102,0.92)";
+    ctx.shadowBlur = mainTitle ? 36 : 20;
+    ctx.globalAlpha = mainTitle ? 0.9 : 1;
+    ctx.fillStyle = COL_NEON;
+    ctx.fillText(text, W/2, y);
+
+    // Inner hot core for title screen only
+    if (mainTitle){
+      ctx.globalAlpha = 1;
+      ctx.shadowColor = "rgba(204,255,226,0.85)";
+      ctx.shadowBlur = 14;
+      ctx.fillStyle = "rgba(210,255,230,0.96)";
+      ctx.fillText(text, W/2, y + 0.5);
+      ctx.fillStyle = COL_NEON;
+      ctx.shadowColor = "rgba(0,228,102,0.95)";
+      ctx.shadowBlur = 24;
+      ctx.fillText(text, W/2, y);
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.shadowBlur = 0;
+    // Subtitle removed for cleaner title treatment.
+    ctx.restore();
+  }
+  function drawFooterHint(text){
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "14px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillStyle = "rgba(217,255,239,0.7)";
+    ctx.fillText(text, W/2, H - 26);
+    ctx.restore();
+  }
+
+  // ============================================================
+  // Screen UIs
+  // ============================================================
+  function buildMenuUI(){
+    ui.buttons = [];
+    const bw = Math.min(360, Math.floor(W * 0.50));
+    const bh = 54;
+    const x = Math.floor(W/2 - bw/2);
+    let y = Math.floor(H * 0.48);
+
+    addButton("quick", x, y, bw, bh, "START", () => {
+      startNewGame({ players:1, mode:"KNOCKOUT", difficulty:"NORMAL", stage:"CLASSIC", series:"BO3", speed:"1X" });
+    });
+    y += 70;
+    addButton("start", x, y, bw, bh, "CUSTOM GAME", () => goTo(State.SETUP));
+    y += 70;
+    addButton("settings", x, y, bw, bh, "SETTINGS", () => goTo(State.SETTINGS));
+    y += 70;
+    addButton("credits", x, y, bw, bh, "CREDIT/HELP", () => goTo(State.CREDITS));
+  }
+
+  function getSetupLayout(){
+    const panelW = Math.min(760, Math.floor(W * 0.90));
+    const panelH = clamp(Math.floor(H * 0.60), 430, 610);
+    const px = Math.floor(W/2 - panelW/2);
+    const py = Math.floor(clamp(H * 0.22, 90, Math.max(90, H - panelH - 54)));
+    const pad = 22;
+    const headerH = 112;
+    const footerH = 108;
+    const viewX = px + pad;
+    const viewY = py + headerH;
+    const viewW = panelW - pad*2 - 10; // keep room for scrollbar gutter
+    const viewH = panelH - headerH - footerH;
+    return { panelW, panelH, px, py, pad, viewX, viewY, viewW, viewH };
+  }
+  function getCreditsLayout(){
+    const panelW = Math.min(760, Math.floor(W * 0.90));
+    const panelH = clamp(Math.floor(H * 0.52), 320, 430);
+    const px = Math.floor(W/2 - panelW/2);
+    const py = Math.floor(clamp(H * 0.26, 88, Math.max(88, H - panelH - 150)));
+    const pad = 22;
+    const headerH = 72;
+    const footerH = 24;
+    const viewX = px + pad;
+    const viewY = py + headerH;
+    const viewW = panelW - pad*2 - 10;
+    const viewH = panelH - headerH - footerH;
+    return { panelW, panelH, px, py, pad, viewX, viewY, viewW, viewH };
+  }
+
+  function buildSetupUI(){
+    ui.buttons = [];
+    const { panelW, panelH, px, py, pad, viewX, viewY, viewW, viewH } = getSetupLayout();
+
+    let y = viewY - setupScrollY;
+
+    function row(btns, cols=btns.length){
+      const gap = 12;
+      const bw = (viewW - gap*(cols-1)) / cols;
+      const bh = 46;
+      let x = viewX;
+      for (const b of btns){
+        addButton(b.id, x, y, bw, bh, b.label, b.onClick, b.enabled!==false, b.selected===true);
+        x += bw + gap;
+      }
+      y += bh + 14;
+    }
+
+    // PLAYERS
+    row([
+      { id:"players_1p", label:"ONE PLAYER", onClick:()=>{ config.players=1; buildSetupUI(); beep(600,0.03,"square",0.03); }, enabled:true, selected:(config.players===1) },
+      { id:"players_2p", label:"TWO PLAYER", onClick:()=>{ config.players=2; buildSetupUI(); beep(600,0.03,"square",0.03); }, enabled:true, selected:(config.players===2) }
+    ], 2);
+
+    // GAME TYPE
+    row([
+      { id:"mode_knockout", label:"KNOCKOUT", onClick:()=>{ config.mode="KNOCKOUT"; buildSetupUI(); beep(600,0.03,"square",0.03); }, enabled:true, selected:(isKnockoutMode()) },
+      { id:"mode_football", label:"FOOTBALL", onClick:()=>{ config.mode="FOOTBALL"; config.stage="CLASSIC"; buildSetupUI(); beep(620,0.04,"square",0.035); }, enabled:true, selected:(isFootballMode()) }
+    ], 2);
+    row([
+      { id:"mode_curling", label:"CURLING", onClick:()=>{ config.mode="CURLING"; config.stage="CLASSIC"; buildSetupUI(); beep(600,0.04,"triangle",0.035); }, enabled:true, selected:(isCurlingMode()) },
+      { id:"mode_hockey", label:"HOCKEY", onClick:()=>{ config.mode="HOCKEY"; config.stage="CLASSIC"; buildSetupUI(); beep(660,0.04,"square",0.035); }, enabled:true, selected:(isHockeyMode()) }
+    ], 2);
+
+    // DIFFICULTY (single-player only)
+    row([
+      { id:"diff_easy", label:"EASY", onClick:()=>{ config.difficulty="EASY"; buildSetupUI(); beep(520,0.03,"triangle",0.03); }, enabled:isSinglePlayerMode(), selected:(isSinglePlayerMode() && config.difficulty==="EASY") },
+      { id:"diff_norm", label:"NORMAL", onClick:()=>{ config.difficulty="NORMAL"; buildSetupUI(); beep(520,0.03,"triangle",0.03); }, enabled:isSinglePlayerMode(), selected:(isSinglePlayerMode() && config.difficulty==="NORMAL") },
+      { id:"diff_hard", label:"HARD", onClick:()=>{ config.difficulty="HARD"; buildSetupUI(); beep(520,0.03,"triangle",0.03); }, enabled:isSinglePlayerMode(), selected:(isSinglePlayerMode() && config.difficulty==="HARD") }
+    ]);
+
+    // STAGE
+    const stageEnabled = isKnockoutMode();
+    row([
+      { id:"stage_classic", label:"CLASSIC", onClick:()=>{ config.stage="CLASSIC"; buildSetupUI(); beep(470,0.03,"square",0.03); }, enabled:stageEnabled, selected:(stageEnabled && config.stage==="CLASSIC") },
+      { id:"stage_bumper3", label:"BUMPERS", onClick:()=>{ config.stage="BUMPER3"; buildSetupUI(); beep(470,0.03,"square",0.03); }, enabled:stageEnabled, selected:(stageEnabled && config.stage==="BUMPER3") },
+      { id:"stage_walls", label:"WALLS", onClick:()=>{ config.stage="WALLS"; buildSetupUI(); beep(470,0.03,"square",0.03); }, enabled:stageEnabled, selected:(stageEnabled && config.stage==="WALLS") },
+      { id:"stage_circle", label:"CIRCLE", onClick:()=>{ config.stage="CIRCLE"; buildSetupUI(); beep(470,0.03,"square",0.03); }, enabled:stageEnabled, selected:(stageEnabled && config.stage==="CIRCLE") }
+    ], 4);
+
+    // SERIES
+    row([
+      { id:"ser_bo3", label:"BEST OF 3", onClick:()=>{ config.series="BO3"; buildSetupUI(); beep(480,0.03,"triangle",0.03); }, enabled:true, selected:(config.series==="BO3") },
+      { id:"ser_bo6", label:"BEST OF 6", onClick:()=>{ config.series="BO6"; buildSetupUI(); beep(480,0.03,"triangle",0.03); }, enabled:true, selected:(config.series==="BO6") },
+      { id:"ser_bo9", label:"BEST OF 9", onClick:()=>{ config.series="BO9"; buildSetupUI(); beep(480,0.03,"triangle",0.03); }, enabled:true, selected:(config.series==="BO9") }
+    ]);
+
+    // SPEED
+    row([
+      { id:"spd_1x", label:"SPEED: 1X", onClick:()=>{ config.speed="1X"; buildSetupUI(); beep(500,0.03,"square",0.03); }, enabled:true, selected:(config.speed==="1X") },
+      { id:"spd_2x", label:"SPEED: 2X", onClick:()=>{ config.speed="2X"; buildSetupUI(); beep(580,0.03,"square",0.03); }, enabled:true, selected:(config.speed==="2X") }
+    ], 2);
+
+    y += 28;
+    const contentBottom = y + setupScrollY + 56;
+    setupScrollMax = Math.max(0, contentBottom - (viewY + viewH));
+    setupScrollY = clamp(setupScrollY, 0, setupScrollMax);
+
+    // BACK / BEGIN (responsive width, no overlap on narrow viewports)
+    const footerGap = 14;
+    const bw2 = Math.floor((viewW - footerGap) / 2);
+    const bh2 = 56;
+    const bx1 = viewX;
+    const bx2 = viewX + bw2 + footerGap;
+    const by = py + panelH - bh2 - 22;
+    addButton("setup_back", bx1, by, bw2, bh2, "BACK", () => { state = State.MENU; buildMenuUI(); beep(300,0.04,"square",0.03); });
+    addButton("setup_begin", bx2, by, bw2, bh2, "BEGIN", () => { startNewGame({ players: config.players, mode: config.mode, difficulty: config.difficulty, stage: config.stage, series: config.series, speed: config.speed }); beep(740,0.05,"triangle",0.04); });
+  }
+
+  function buildSettingsUI(){
+    ui.buttons = [];
+    const bw = Math.min(280, Math.floor(W * 0.38));
+    const bh = 50;
+    addButton("back", Math.floor(W/2 - bw/2), Math.floor(H * 0.74), bw, bh, "BACK", () => {
+      if (settingsBackState === State.PAUSE){ state = State.PAUSE; ui.buttons = []; /* keep paused */ }
+      else { goTo(State.MENU); }
+    });
+  }
+
+  function buildCreditsUI(){
+    ui.buttons = [];
+    const bw = Math.min(280, Math.floor(W * 0.38));
+    const bh = 50;
+    const { py, panelH } = getCreditsLayout();
+    const by = Math.floor(Math.min(H - bh - 34, py + panelH + 24));
+    creditsScrollY = clamp(creditsScrollY, 0, creditsScrollMax);
+    addButton("back", Math.floor(W/2 - bw/2), by, bw, bh, "BACK", () => goTo(State.MENU));
+  }
+
+  function buildWinUI(){
+    ui.buttons = [];
+    const bw = Math.min(320, Math.floor(W * 0.44));
+    const bh = 54;
+    const x = Math.floor(W/2 - bw/2);
+    let y = Math.floor(H * 0.60);
+    const primaryLabel = game.seriesOver ? "NEW GAME" : "NEXT MATCH";
+
+    addButton("again", x, y, bw, bh, primaryLabel, () => {
+      if (game.seriesOver) startFreshSeries();
+      else beginNextMatch();
+    });
+    y += 70;
+    addButton("menu", x, y, bw, bh, "RETURN TO MENU", () => goTo(State.MENU));
+  }
+
+  
+  function beginRevealThenExecute(){
+    // Trigger a brief reveal (show BOTH teams' planned arrows), then resolve movement.
+    if (state !== State.GAME) return;
+    if (game.phase !== "plan") return;
+
+    if (isCurlingMode()){
+      beginResolve();
+      return;
+    }
+
+    if (isSinglePlayerMode()){
+      if (!allPlansReadyFor(game.team1)) return;
+      // Precompute AI targets so they are visible during reveal.
+      aiPlanTargets();
+      game.aiPlannedThisTurn = true;
+    } else {
+      // In two-player mode we only reveal after Player 2 has set plans.
+      if (!game.p1Ready) return;
+      if (!allPlansReadyFor(game.team2)) return;
+    }
+
+    revealActive = true;
+    revealPending = true;
+    revealTimer = REVEAL_DURATION;
+    beep(920, 0.03, "square", 0.02);
+  }
+
+function buildPauseUI(){
+    ui.pauseButtons = [];
+    const panelW = Math.min(560, Math.floor(W * 0.78));
+    const panelH = 412;
+    const bw = Math.min(360, Math.floor(panelW * 0.70));
+    const bh = 52;
+    const x = Math.floor(W/2 - bw/2);
+    const py = Math.floor(H/2 - panelH/2);
+    let y = py + 120;
+
+    const add = (id, yy, label, onClick) =>
+      ui.pauseButtons.push({ id, x, y: yy, w: bw, h: bh, label, onClick, enabled: true });
+
+    add("pause_resume", y, "RESUME", () => resumeGame()); y += 62;
+    add("pause_restart_round", y, "RESTART ROUND", () => {
+      if (state !== State.PAUSE) return;
+      resetMatch();
+      beep(360, 0.05, "square", 0.035);
+      resumeGame();
+    }); y += 62;
+    add("pause_settings", y, "SETTINGS", () => { settingsBackState = State.PAUSE; state = State.SETTINGS; ui.buttons = []; buildSettingsUI(); }); y += 62;
+    add("pause_menu", y, "MAIN MENU", () => { paused = false; settingsBackState = null; ui.pauseButtons = []; goTo(State.MENU); });
+  }
+
+  // ============================================================
+  // Settings toggle rows
+  // ============================================================
+  function drawToggleRow(x, y, label, value){
+    ctx.save();
+    ctx.font = "16px ui-monospace, Menlo, Consolas, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = COL_TEXT;
+    ctx.fillText(label, x, y);
+
+    const pillW = 84, pillH = 28;
+    const px = x + 260, py = y - pillH / 2;
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.strokeStyle = value ? "rgba(0,228,102,0.9)" : "rgba(0,228,102,0.35)";
+    ctx.lineWidth = 2;
+    ctx.shadowColor = "rgba(0,228,102,0.7)";
+    ctx.shadowBlur = value ? 14 : 8;
+    roundRect(ctx, px, py, pillW, pillH, 999);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+
+    const knobR = 10;
+    const kx = value ? (px + pillW - 16) : (px + 16);
+    const ky = py + pillH/2;
+    ctx.beginPath();
+    ctx.fillStyle = value ? COL_NEON : "rgba(217,255,239,0.55)";
+    ctx.shadowColor = value ? "rgba(0,228,102,0.85)" : "rgba(217,255,239,0.25)";
+    ctx.shadowBlur = value ? 14 : 6;
+    ctx.arc(kx, ky, knobR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+    return { x: px, y: py, w: pillW, h: pillH };
+  }
+
+  // ============================================================
+  // Gameplay: update
+  // ============================================================
+  function applyFriction(u, simMul=1){
+    const f = Math.pow(PHYS.friction, Math.max(1, simMul));
+    u.vx *= f;
+    u.vy *= f;
+    if (Math.abs(u.vx) < PHYS.minSpeed) u.vx = 0;
+    if (Math.abs(u.vy) < PHYS.minSpeed) u.vy = 0;
+  }
+
+  function swapToPlayer2Plan(){
+    game.planOwner = 2;
+    game.selected = -1;
+  }
+
+  
+  function stepUnitWithWalls(u, dt){
+    // dt is in "frames" (because main sim uses dt*60). We sub-step so the unit can't jump through thin walls.
+    const speed = Math.hypot(u.vx, u.vy);
+    const maxStepDist = Math.max(4, u.r * 0.45);
+    const steps = clamp(Math.ceil((speed * dt) / maxStepDist), 1, 14);
+    const sdt = dt / steps;
+
+    for (let i=0; i<steps; i++){
+      u.x += u.vx * sdt;
+      u.y += u.vy * sdt;
+
+      if (game.walls && game.walls.length){
+        for (const w of game.walls){
+          resolveCircleRectCollision(u, w);
+
+          // Safeguard: if still inside expanded wall bounds, snap to nearest edge.
+          const ex0 = w.x - u.r, ex1 = w.x + w.w + u.r;
+          const ey0 = w.y - u.r, ey1 = w.y + w.h + u.r;
+          if (u.x >= ex0 && u.x <= ex1 && u.y >= ey0 && u.y <= ey1){
+            const dl = Math.abs(u.x - ex0);
+            const dr = Math.abs(ex1 - u.x);
+            const dtp = Math.abs(u.y - ey0);
+            const db = Math.abs(ey1 - u.y);
+            const m = Math.min(dl, dr, dtp, db);
+            if (m === dl){ u.x = ex0; if (u.vx < 0) u.vx *= -0.6; }
+            else if (m === dr){ u.x = ex1; if (u.vx > 0) u.vx *= -0.6; }
+            else if (m === dtp){ u.y = ey0; if (u.vy < 0) u.vy *= -0.6; }
+            else { u.y = ey1; if (u.vy > 0) u.vy *= -0.6; }
+          }
+        }
+      }
+    }
+  }
+
+function updateGameplay(dt){
+    if (state !== State.GAME) return;
+    const simMul = speedMultiplier();
+
+    // Multiplayer privacy gate (local multiplayer)
+    if (usesPrivacyGate() && game.gate !== 0){
+      // Wait for click/tap to begin the correct player\'s planning turn.
+      // While gated: hide plans and block all planning input.
+      if (game.gateHold > 0){
+        game.gateHold = Math.max(0, game.gateHold - dt);
+      } else if (input.justDown){
+        clearPlayerGate();
+        beep(640, 0.04, "square", 0.03);
+      }
+      ui.pressed = null;
+      input.justDown = false;
+      input.justUp = false;
+      return;
+    }
+
+    
+    // Reveal phase: show BOTH teams' planned arrows for a moment, then resolve.
+    if (revealActive){
+      revealTimer -= dt * simMul;
+      if (revealTimer <= 0){
+        revealActive = false;
+        if (revealPending){
+          revealPending = false;
+          beginResolve();
+        }
+      }
+      // During reveal, block planning input & selection.
+      ui.pressed = null;
+      input.justDown = false;
+      input.justUp = false;
+      return;
+    }
+
+    // Curling AI fires automatically on AI turns (single-player only).
+    if (isSinglePlayerMode() && isCurlingMode() && game.phase === "plan" && game.curling.turnTeam === 2){
+      let stone = getCurlingActiveStone();
+      if (!stone) stone = spawnCurlingShot(2);
+      if (stone && !stone.target){
+        aiPlanTargets();
+      }
+      if (stone && stone.target){
+        beginResolve();
+      }
+      input.justDown = false;
+      input.justUp = false;
+      return;
+    }
+
+// Planning input
+    if (game.phase === "plan"){
+      const team = activePlanningTeam();
+      const activeCurlStone = isCurlingMode() ? getCurlingActiveStone() : null;
+
+      if (input.justDown){
+        // ignore if UI pressed (Execute/Clear etc.)
+        if (!ui.pressed){
+          const mx = input.x, my = input.y;
+
+          // select a living unit
+          let picked = -1;
+          for (let i = 0; i < team.length; i++){
+            const u = team[i];
+            if (!u.alive) continue;
+            if (activeCurlStone && u !== activeCurlStone) continue;
+            const dx = mx - u.x, dy = my - u.y;
+            if (dx*dx + dy*dy <= (u.r + 10)*(u.r + 10)){
+              picked = i;
+              break;
+            }
+          }
+
+          if (picked !== -1){
+            game.selected = picked;
+            beep(620, 0.03, "square", 0.025);
+          } else if (game.selected !== -1 && isInsidePlatform(mx, my)){
+            const u = team[game.selected];
+            if (u && u.alive){
+              const dx = mx - u.x, dy = my - u.y;
+              const n = normalize(dx, dy);
+              const dist = clamp(Math.hypot(dx, dy), 0, game.maxMoveDist);
+
+              const tx = u.x + n.x * dist;
+              const ty = u.y + n.y * dist;
+
+              // clamp inside platform with margin
+              const margin = u.r + 6;
+              const p = game.platform;
+              let fx = tx, fy = ty;
+
+              if (p.shape === "circle"){
+                const dx2 = fx - p.cx, dy2 = fy - p.cy;
+                const d2 = Math.hypot(dx2, dy2) || 1;
+                const maxR = Math.max(0, (p.radius - margin));
+                if (d2 > maxR){
+                  const s = maxR / d2;
+                  fx = p.cx + dx2 * s;
+                  fy = p.cy + dy2 * s;
+                }
+              } else {
+                fx = clamp(fx, p.x + margin, p.x + p.w - margin);
+                fy = clamp(fy, p.y + margin, p.y + p.h - margin);
+              }
+
+              u.target = { x: fx, y: fy };
+              beep(420 + (dist / game.maxMoveDist) * 240, 0.04, "triangle", 0.03);
+
+              if (!isCurlingMode()){
+                // auto-advance within active team
+                let next = -1;
+                for (let i = 0; i < team.length; i++){
+                  const j = (game.selected + 1 + i) % team.length;
+                  const v = team[j];
+                  if (v.alive && !v.target){ next = j; break; }
+                }
+                game.selected = next;
+              }
+            }
+          } else {
+            game.selected = -1;
+          }
+        }
+      }
+    }
+
+    // Resolve phase physics
+    
+    // Keep AI targets stage-safe even if setup changes between frames.
+    if (isSinglePlayerMode() && !isCurlingMode() && game.phase === "plan"){
+      for (const u of game.team2){
+        if (!u.alive || !u.target) continue;
+        if (isFootballMode() || isHockeyMode()){
+          const safe = clampPointToPlatformForUnit(u, u.target.x, u.target.y);
+          u.target.x = safe.x;
+          u.target.y = safe.y;
+        } else {
+          const safe = findAIMoveTarget(u, u.target.x, u.target.y);
+          u.target.x = safe.x;
+          u.target.y = safe.y;
+        }
+      }
+    }
+
+if (game.phase === "resolve"){
+      const all = [...game.team1, ...game.team2];
+      game.turnT += dt * simMul;
+
+      // Turn-based motion: velocities are set once in executePlan() (initial impulse).
+      // After that it’s pure momentum + friction + collisions (no continuous steering/pulling).
+
+      // Integrate (sub-stepped when walls exist to prevent tunneling)
+      for (const u of all){
+        if (!u.alive) continue;
+        if (config.stage === "WALLS" && game.walls && game.walls.length){
+          stepUnitWithWalls(u, dt * 60 * simMul);
+        } else {
+          u.x += u.vx * dt * 60 * simMul;
+          u.y += u.vy * dt * 60 * simMul;
+        }
+        if (isFootballMode() || isCurlingMode() || isHockeyMode()){
+          constrainFootballUnit(u);
+        }
+        applyFriction(u, simMul);
+      }
+
+// Collisions
+      let intensity = 0;
+      if (game.bumpers && game.bumpers.length){
+        for (let it=0; it<2 * simMul; it++){
+          for (const u of all){
+            if (!u.alive) continue;
+            for (const b of game.bumpers){
+              intensity = Math.max(intensity, resolveCircleCollisionStatic(u, b));
+            }
+          }
+        }
+      }
+      for (let it=0; it<4 * simMul; it++){
+for (let i = 0; i < all.length; i++){
+        const a = all[i];
+        if (!a.alive) continue;
+        for (let j = i + 1; j < all.length; j++){
+          const b = all[j];
+          if (!b.alive) continue;
+          intensity = Math.max(intensity, resolveCircleCollision(a, b));
+        }
+      }
+}
+
+      if (intensity > 0){
+        if (settings.screenshake){
+          game.impactShake = clamp(game.impactShake + intensity * 10, 0, 10);
+        }
+        impactSound(clamp(intensity, 0, 1));
+      }
+      game.impactShake = Math.max(0, game.impactShake - dt * 16 * simMul);
+
+      if (isFootballMode()){
+        if (footballResolveStep(all, dt * simMul)) return;
+      } else if (isHockeyMode()){
+        if (hockeyResolveStep(all, dt * simMul)) return;
+      } else if (isCurlingMode()){
+        // No eliminations in curling; points are counted after all shots settle.
+      } else {
+        // Eliminations
+        for (const u of all){
+          if (!u.alive) continue;
+          if (!isOnPlatform(u)){
+            u.alive = false;
+            u.vx = u.vy = 0;
+            u.target = null;
+            beep(220, 0.06, "sawtooth", 0.03);
+          }
+        }
+
+        // Win condition
+        const t1 = aliveCount(game.team1);
+        const t2 = aliveCount(game.team2);
+        if (t1 === 0 && t2 === 0){
+          endRound("ai"); // edge case
+          return;
+        }
+        if (t1 === 0){ endRound("ai"); return; }
+        if (t2 === 0){ endRound("player"); return; }
+      }
+
+      // End resolve when window over & settled
+      if (game.turnT > game.turnDur){
+        let moving = false;
+        for (const u of all){
+          if (!u.alive) continue;
+          if (Math.hypot(u.vx, u.vy) > 0.12){ moving = true; break; }
+        }
+        if (!moving){
+          if (isCurlingMode()){
+            if (advanceCurlingTurn()) return;
+          } else {
+            for (const u of all) u.target = null;
+            game.phase = "plan";
+            game.selected = -1;
+            game.turnT = 0;
+
+            // reset hotseat flow
+            game.planOwner = 1;
+            game.p1Ready = false;
+
+            clearPlayerGate();
+            if (usesPrivacyGate()){
+              beginPlayerGate(1, "PASS DEVICE TO PLAYER 1");
+            }
+          }
+        }
+      }
+    }
+
+    input.justDown = false;
+    input.justUp = false;
+  }
+
+  // ============================================================
+  // Gameplay UI: platform + units + plan markers
+  // ============================================================
+  function drawPlatform(){
+    const plat = game.platform;
+
+    // Solid arena fill first so background/grid never bleeds through.
+    ctx.save();
+    if (plat.shape === "circle"){
+      ctx.beginPath();
+      ctx.arc(plat.cx, plat.cy, plat.radius, 0, TAU);
+    } else {
+      roundRect(ctx, plat.x, plat.y, plat.w, plat.h, 18);
+    }
+    ctx.fillStyle = COL_ARENA_FILL;
+    ctx.fill();
+    ctx.restore();
+
+    if (plat.shape === "circle"){
+      // neon rim + inner grid, clipped to circle
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(plat.cx, plat.cy, plat.radius, 0, TAU);
+      ctx.strokeStyle = COL_NEON;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = COL_NEON;
+      ctx.shadowBlur = 30;
+      ctx.stroke();
+
+      // outer halo ring (green, matching other arenas)
+      ctx.beginPath();
+      ctx.arc(plat.cx, plat.cy, plat.radius + 1, 0, TAU);
+      ctx.strokeStyle = "rgba(0,228,102,0.34)";
+      ctx.lineWidth = 8;
+      ctx.shadowColor = "rgba(0,228,102,0.95)";
+      ctx.shadowBlur = 26;
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.clip();
+
+      // subtle inner grid
+      ctx.globalAlpha = 0.11;
+      ctx.strokeStyle = COL_NEON;
+      ctx.lineWidth = 1;
+      const step = 34;
+      for (let y = plat.y + 16; y <= plat.y + plat.h - 16; y += step){
+        ctx.beginPath(); ctx.moveTo(plat.x, y); ctx.lineTo(plat.x + plat.w, y); ctx.stroke();
+      }
+      for (let x = plat.x + 16; x <= plat.x + plat.w - 16; x += step){
+        ctx.beginPath(); ctx.moveTo(x, plat.y); ctx.lineTo(x, plat.y + plat.h); ctx.stroke();
+      }
+
+      ctx.restore();
+      return;
+    }
+
+    // default rectangular platform
+    ctx.save();
+    roundRect(ctx, plat.x, plat.y, plat.w, plat.h, 18);
+    ctx.strokeStyle = COL_NEON;
+    ctx.lineWidth = 3;
+    ctx.shadowColor = COL_NEON;
+    ctx.shadowBlur = 28;
+    ctx.stroke();
+
+    // soft outer halo
+    roundRect(ctx, plat.x, plat.y, plat.w, plat.h, 18);
+    ctx.strokeStyle = "rgba(0,228,102,0.30)";
+    ctx.lineWidth = 7;
+    ctx.shadowColor = "rgba(0,228,102,0.88)";
+    ctx.shadowBlur = 24;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    if (isCurlingMode()){
+      const c = game.curling;
+      const rr = 18;
+      ctx.save();
+      roundRect(ctx, plat.x, plat.y, plat.w, plat.h, rr);
+      ctx.clip();
+
+      // Curling house rings: 5/7/8/10 points toward center.
+      const rings = [
+        { r: c.ring5, col: "rgba(0,228,102,0.18)", label: "5" },
+        { r: c.ring7, col: "rgba(0,228,102,0.26)", label: "7" },
+        { r: c.ring8, col: "rgba(255,255,255,0.20)", label: "8" },
+        { r: c.ring10, col: "rgba(255,255,255,0.34)", label: "10" }
+      ];
+      for (const ring of rings){
+        ctx.fillStyle = ring.col;
+        ctx.strokeStyle = "rgba(255,255,255,0.55)";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(c.houseX, c.houseY, ring.r, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = "rgba(255,255,255,0.88)";
+      ctx.font = "11px ui-monospace, Menlo, Consolas, monospace";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (const ring of rings){
+        ctx.fillText(ring.label, c.houseX + ring.r + 8, c.houseY);
+      }
+
+      ctx.restore();
+    } else if (isHockeyMode()){
+      const rr = 18;
+      const g = hockeyGoalMouth(plat);
+      ctx.save();
+      roundRect(ctx, plat.x, plat.y, plat.w, plat.h, rr);
+      ctx.clip();
+
+      // Rink guide lines.
+      ctx.strokeStyle = "rgba(0,228,102,0.22)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 1; i <= 8; i++){
+        const x = plat.x + (plat.w * i / 9);
+        ctx.moveTo(x, plat.y + 4);
+        ctx.lineTo(x, plat.y + plat.h - 4);
+      }
+      ctx.stroke();
+
+      // Center stripe + faceoff circle.
+      ctx.strokeStyle = "rgba(0,228,102,0.42)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(plat.cx, plat.y);
+      ctx.lineTo(plat.cx, plat.y + plat.h);
+      ctx.stroke();
+      const cr = Math.min(plat.h * 0.24, plat.w * 0.10);
+      ctx.strokeStyle = "rgba(255,255,255,0.58)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(plat.cx, plat.cy, cr, 0, TAU);
+      ctx.stroke();
+
+      // Goal mouths and posts.
+      ctx.strokeStyle = "rgba(255,255,255,0.96)";
+      ctx.lineWidth = 2.8;
+      ctx.shadowColor = "rgba(255,255,255,0.95)";
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.moveTo(plat.x + 2, g.top);
+      ctx.lineTo(plat.x + 2, g.bottom);
+      ctx.moveTo(plat.x + plat.w - 2, g.top);
+      ctx.lineTo(plat.x + plat.w - 2, g.bottom);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // Brighter crease glow near goals.
+      ctx.fillStyle = "rgba(0,228,102,0.14)";
+      const creaseR = Math.max(22, plat.h * 0.10);
+      ctx.beginPath();
+      ctx.arc(plat.x + g.depth + 10, plat.cy, creaseR, Math.PI * 0.5, Math.PI * 1.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(plat.x + plat.w - g.depth - 10, plat.cy, creaseR, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = "rgba(0,228,102,0.72)";
+      ctx.lineWidth = 2;
+      ctx.shadowColor = "rgba(0,228,102,0.85)";
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(plat.x + g.depth + 10, plat.cy, creaseR, Math.PI * 0.5, Math.PI * 1.5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(plat.x + plat.w - g.depth - 10, plat.cy, creaseR, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      ctx.restore();
+    } else if (isFootballMode()){
+      const rr = 18;
+      ctx.save();
+      roundRect(ctx, plat.x, plat.y, plat.w, plat.h, rr);
+      ctx.clip();
+
+      const z = footballGoalLines(plat);
+
+      // End zones.
+      ctx.fillStyle = "rgba(0,228,102,0.08)";
+      ctx.fillRect(plat.x, plat.y, z.ez, plat.h);
+      ctx.fillRect(plat.x + plat.w - z.ez, plat.y, z.ez, plat.h);
+
+      // Yard lines (vertical).
+      ctx.strokeStyle = "rgba(0,228,102,0.20)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 1; i <= 9; i++){
+        const x = plat.x + (plat.w * i / 10);
+        ctx.moveTo(x, plat.y + 4);
+        ctx.lineTo(x, plat.y + plat.h - 4);
+      }
+      ctx.stroke();
+
+      // Goal lines.
+      ctx.strokeStyle = "rgba(0,228,102,0.42)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(z.left, plat.y);
+      ctx.lineTo(z.left, plat.y + plat.h);
+      ctx.moveTo(z.right, plat.y);
+      ctx.lineTo(z.right, plat.y + plat.h);
+      ctx.stroke();
+
+      // Center circle + center divider.
+      const cr = Math.min(plat.h * 0.36, plat.w * 0.12);
+      ctx.strokeStyle = "rgba(255,255,255,0.58)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(plat.cx, plat.cy, cr, 0, TAU);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(0,228,102,0.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(plat.cx, plat.y);
+      ctx.lineTo(plat.cx, plat.y + plat.h);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      // default inner grid
+      ctx.globalAlpha = 0.11;
+      ctx.strokeStyle = COL_NEON;
+      ctx.lineWidth = 1;
+      const step = 34;
+      for (let y = plat.y + 16; y <= plat.y + plat.h - 16; y += step){
+        ctx.beginPath(); ctx.moveTo(plat.x, y); ctx.lineTo(plat.x + plat.w, y); ctx.stroke();
+      }
+      for (let x = plat.x + 16; x <= plat.x + plat.w - 16; x += step){
+        ctx.beginPath(); ctx.moveTo(x, plat.y); ctx.lineTo(x, plat.y + plat.h); ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawUnit(u, colorMain){
+    if (!u.alive) return;
+    ctx.save();
+
+    // Outer team glow halo (green/red), similar to neon tube spill.
+    ctx.shadowColor = colorMain;
+    ctx.shadowBlur = 30;
+    ctx.strokeStyle = colorMain;
+    ctx.lineWidth = 6.0;
+    ctx.globalAlpha = 0.46;
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.r + 0.8, 0, Math.PI*2);
+    ctx.stroke();
+
+    // Mid glow band to tighten the halo.
+    ctx.shadowBlur = 16;
+    ctx.lineWidth = 3.0;
+    ctx.globalAlpha = 0.74;
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.r + 0.2, 0, Math.PI*2);
+    ctx.stroke();
+
+    // Thin bright white ring core (hollow center).
+    ctx.shadowColor = "rgba(255,255,255,0.95)";
+    ctx.shadowBlur = 10;
+    ctx.strokeStyle = "rgba(255,255,255,0.94)";
+    ctx.lineWidth = 2.2;
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, Math.max(2, u.r - 0.8), 0, Math.PI*2);
+    ctx.stroke();
+
+    // Light colored edge tint so each team still reads instantly.
+    ctx.shadowColor = colorMain;
+    ctx.shadowBlur = 8;
+    ctx.strokeStyle = colorMain;
+    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = 0.88;
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, Math.max(2, u.r - 2.1), 0, Math.PI*2);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawFootballBall(){
+    if (!isFootballMode()) return;
+    const ft = game.football;
+    const carrier = getFootballCarrierUnit();
+    const bx = carrier ? carrier.x : ft.x;
+    const by = carrier ? carrier.y : ft.y;
+
+    ctx.save();
+    ctx.shadowColor = "rgba(255,255,255,0.95)";
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = "rgba(255,255,255,0.98)";
+    ctx.beginPath();
+    ctx.arc(bx, by, ft.r, 0, TAU);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = "rgba(255,255,255,0.95)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(bx, by, ft.r + 2.6, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+  }
+  function drawHockeyPuck(){
+    if (!isHockeyMode()) return;
+    const hk = game.hockey;
+    ctx.save();
+    ctx.shadowColor = "rgba(255,255,255,0.7)";
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = "rgba(255,255,255,0.96)";
+    ctx.beginPath();
+    ctx.arc(hk.x, hk.y, hk.r, 0, TAU);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(0,0,0,0.78)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(hk.x, hk.y, Math.max(2, hk.r - 1.2), 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+  }
+  function drawSportScoreboard(){
+    const p = game.platform;
+    const sideLabel = isTwoPlayerMode() ? "P2" : "AI";
+    const bw = Math.floor(clamp(p.w * 0.62, 340, 620));
+    const bh = 48;
+    const bx = Math.floor(W/2 - bw/2);
+    const by = Math.floor(Math.max(66, p.y - bh - 20));
+    const lx = Math.floor(bx + bw * 0.22);
+    const rx = Math.floor(bx + bw * 0.78);
+    const cx = Math.floor(bx + bw * 0.50);
+
+    ctx.save();
+    roundRect(ctx, bx, by, bw, bh, 10);
+    ctx.fillStyle = "rgba(0,0,0,0.76)";
+    ctx.strokeStyle = "rgba(0,228,102,0.56)";
+    ctx.lineWidth = 2;
+    ctx.shadowColor = "rgba(0,228,102,0.55)";
+    ctx.shadowBlur = 14;
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "rgba(217,255,239,0.74)";
+    ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillText("P1", lx, by + 10);
+    ctx.fillText(sideLabel, rx, by + 10);
+
+    let leftScore = game.playerWins;
+    let rightScore = game.aiWins;
+    const meta = seriesMeta();
+    const roundText = `ROUND ${clamp(game.match, 1, meta.bestOf)}/${meta.bestOf}`;
+
+    ctx.fillStyle = "rgba(246,255,250,0.96)";
+    ctx.font = "800 23px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillText(String(leftScore), lx, by + 29);
+    ctx.fillText(String(rightScore), rx, by + 29);
+
+    ctx.fillStyle = "rgba(217,255,239,0.86)";
+    ctx.font = "11px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillText(roundText, cx, by + 11);
+    ctx.restore();
+  }
+
+  function drawTargetMarker(tx, ty, color, alpha=1){
+  // Endpoint marker at the predicted destination.
+  // Color should match the team (green/red) so it reads clearly.
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 18;
+  ctx.beginPath();
+  ctx.arc(tx, ty, 10, 0, Math.PI*2);
+  ctx.stroke();
+  // inner dot
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(tx, ty, 3.5, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+}
+
+  
+  function drawWalls(){
+    if (!game.walls || game.walls.length === 0) return;
+    for (const w of game.walls){
+      ctx.save();
+      ctx.fillStyle = "rgba(0,36,20,0.30)";
+      ctx.fillRect(w.x, w.y, w.w, w.h);
+
+      ctx.shadowColor = "rgba(0,228,102,0.95)";
+      ctx.shadowBlur = 24;
+      ctx.strokeStyle = "rgba(0,228,102,0.82)";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(w.x+1, w.y+1, w.w-2, w.h-2);
+
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "rgba(0,228,102,0.36)";
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(w.x+4, w.y+4, w.w-8, w.h-8);
+      ctx.restore();
+    }
+  }
+
+  function drawBumpers(){
+    if (!game.bumpers || game.bumpers.length === 0) return;
+    for (const b of game.bumpers){
+      ctx.save();
+      ctx.shadowColor = "rgba(80,220,255,1)";
+      ctx.shadowBlur = 30;
+      ctx.strokeStyle = "rgba(120,240,255,0.95)";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 0.72;
+      ctx.strokeStyle = "rgba(120,240,255,0.82)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, Math.max(2, b.r-10), 0, Math.PI*2);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.30;
+      ctx.fillStyle = "rgba(120,240,255,0.55)";
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, Math.max(2, b.r-14), 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawPlanLines(){
+    if (state !== State.GAME) return;
+    if (game.phase !== "plan") return; // never show planning trails during execute/settle
+
+    // If we're revealing, show ALL planned lines (both teams) regardless of mode/privacy.
+    if (revealActive && game.phase === "plan"){
+      const drawTeam = (team, stroke, glow) => {
+        ctx.globalAlpha = 0.75;
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 2;
+        ctx.shadowColor = glow;
+        ctx.shadowBlur = 10;
+        for (const u of team){
+          if (!u.alive || !u.target) continue;
+          ctx.beginPath();
+          ctx.moveTo(u.x, u.y);
+          ctx.lineTo(u.target.x, u.target.y);
+          ctx.stroke();
+          drawTargetMarker(u.target.x, u.target.y, stroke);
+        }
+      };
+
+      ctx.save();
+      drawTeam(game.team1, "rgba(0,228,102,0.9)", "rgb(0,228,102)");
+      drawTeam(game.team2, "rgba(255,80,80,0.9)", "rgb(255,80,80)");
+      ctx.restore();
+      return;
+    }
+
+    // MULTIPLAYER PRIVACY:
+    // - During two-player plan phase, only show the CURRENT player's plans (never the opponent's).
+    // - During gate screens or resolve, show no plans.
+    if (usesPrivacyGate()){
+      if (game.phase !== "plan" || game.gate !== 0) return;
+
+      const showTeam = (game.planOwner === 1) ? game.team1 : game.team2;
+      const colLine  = (game.planOwner === 1) ? "rgba(0,228,102,0.70)" : "rgba(255,60,80,0.70)";
+      const colShad  = (game.planOwner === 1) ? "rgba(0,228,102,0.55)" : "rgba(255,60,80,0.55)";
+
+      ctx.save();
+      for (const u of showTeam){
+        if (!u.alive || !u.target) continue;
+        ctx.globalAlpha = 0.60;
+        ctx.strokeStyle = colLine;
+        ctx.lineWidth = 2;
+        ctx.shadowColor = colShad;
+        ctx.shadowBlur = 8;
+
+        ctx.beginPath();
+        ctx.moveTo(u.x, u.y);
+        ctx.lineTo(u.target.x, u.target.y);
+        ctx.stroke();
+
+        // target marker
+        ctx.save();
+        ctx.globalAlpha = 0.70;
+        ctx.strokeStyle = colLine.replace("0.70", "0.75");
+        ctx.shadowColor = colShad;
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.arc(u.target.x, u.target.y, 10, 0, Math.PI*2);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.arc(u.target.x, u.target.y, 18, 0, Math.PI*2);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.shadowBlur = 0;
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Single-player modes: show player's planned lines during planning only.
+    const showTeam = isCurlingMode() ? activePlanningTeam() : game.team1;
+    ctx.save();
+    for (const u of showTeam){
+      if (!u.alive || !u.target) continue;
+      ctx.globalAlpha = 0.60;
+      ctx.strokeStyle = "rgba(0,228,102,0.70)";
+      ctx.lineWidth = 2;
+      ctx.shadowColor = "rgba(0,228,102,0.55)";
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(u.x, u.y);
+      ctx.lineTo(u.target.x, u.target.y);
+      ctx.stroke();
+      drawTargetMarker(u.target.x, u.target.y, "rgba(0,228,102,0.70)", 0.70);
+      ctx.shadowBlur = 0;
+    }
+    ctx.restore();
+  }
+
+
+  function drawSelectionRing(){
+    if (state !== State.GAME) return;
+    if (game.phase !== "plan") return;
+    if (game.selected < 0) return;
+    if (usesPrivacyGate() && game.gate !== 0) return;
+
+    const team = activePlanningTeam();
+    const u = team[game.selected];
+    if (!u || !u.alive) return;
+
+    const col = (u.team === 1) ? "rgba(0,228,102,0.9)" : "rgba(255,60,80,0.9)";
+    ctx.save();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.shadowColor = col;
+    ctx.shadowBlur = 18;
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.r + 10, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Gameplay buttons
+  function buildGameUI(){
+    ui.buttons = [];
+
+    const gap = 12;
+    const totalW = Math.min(Math.floor(W * 0.88), Math.floor(game.platform.w * 0.92));
+    const pauseW = clamp(Math.floor(totalW * 0.22), 110, 170);
+    const bw = Math.floor((totalW - pauseW - gap*2) / 2);
+    const bh = 44;
+    const x = Math.floor(W/2 - totalW/2);
+    const y = Math.floor(game.platform.y + game.platform.h + 22);
+
+    addButton("primary", x, y, bw, bh, "START", () => {
+      if (isCurlingMode()){
+        const stone = getCurlingActiveStone();
+        if (!stone || !stone.target) return;
+        if (isSinglePlayerMode() && game.curling.turnTeam !== 1) return;
+        beginResolve();
+      } else if (isSinglePlayerMode()){
+        if (!allPlansReadyFor(game.team1)) return;
+        beginRevealThenExecute();
+      } else {
+        // Two-player flow:
+        // P1 plans -> READY -> handoff -> P2 plans -> START
+        if (!game.p1Ready){
+          if (!allPlansReadyFor(game.team1)) return;
+          game.p1Ready = true;
+          swapToPlayer2Plan();
+          beginPlayerGate(2, "PASS DEVICE TO PLAYER 2");
+        } else {
+          if (!allPlansReadyFor(game.team2)) return;
+          beginRevealThenExecute();
+        }
+      }
+    });
+
+    addButton("pause_ingame", x + bw + gap, y, pauseW, bh, "PAUSE", () => {
+      if (state === State.GAME) pauseGame();
+    });
+    addButton("clear", x + bw + gap + pauseW + gap, y, bw, bh, "CLEAR (C)", () => clearPlans());
+  }
+
+  function setGameUIButtonStates(){
+    for (const b of getActiveButtons()){
+      if (b.id === "primary"){
+        if (state !== State.GAME || game.phase !== "plan"){ b.enabled = false; continue; }
+
+        if (isCurlingMode()){
+          b.label = "START";
+          const stone = getCurlingActiveStone();
+          b.enabled = isSinglePlayerMode()
+            ? (game.curling.turnTeam === 1 && !!stone && !!stone.target)
+            : (!!stone && !!stone.target);
+        } else if (isSinglePlayerMode()){
+          b.label = "START";
+          b.enabled = allPlansReadyFor(game.team1);
+        } else {
+          if (!game.p1Ready){
+            b.label = "START PLAYER 1";
+            b.enabled = allPlansReadyFor(game.team1) && game.gate===0;
+          } else {
+            b.label = "START PLAYER 2";
+            b.enabled = allPlansReadyFor(game.team2) && game.gate===0;
+          }
+        }
+      }
+      if (b.id === "clear"){
+        if (isCurlingMode()){
+          const stone = getCurlingActiveStone();
+          b.enabled = (state === State.GAME && game.phase === "plan" && !!stone && !!stone.target &&
+            (isTwoPlayerMode() || game.curling.turnTeam === 1));
+        } else {
+          b.enabled = (state === State.GAME && game.phase === "plan" && game.gate===0);
+        }
+      }
+      if (b.id === "pause_ingame"){
+        b.enabled = (state === State.GAME);
+      }
+    }
+  }
+
+  function drawHUD(){
+    if (state !== State.GAME && state !== State.PAUSE) return;
+    // Intentionally blank: round/score is now shown only in the compact scoreboard panel.
+  }
+
+  function drawGateOverlay(){
+    if (state !== State.GAME) return;
+    if (!usesPrivacyGate()) return;
+    if (game.gate === 0) return;
+
+    const title = game.gateMsg || `PASS DEVICE TO PLAYER ${game.gateTeam}`;
+    const detail = `PLAYER ${game.gateTeam} - TAP TO START PLANNING`;
+
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.86)";
+    ctx.fillRect(0, 0, W, H);
+
+    const pw = Math.min(640, Math.floor(W * 0.84));
+    const ph = 220;
+    const px = Math.floor(W/2 - pw/2);
+    const py = Math.floor(H/2 - ph/2);
+    drawPanel(px, py, pw, ph);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = COL_NEON;
+    ctx.font = "800 34px ui-monospace, Menlo, Consolas, monospace";
+    ctx.shadowColor = "rgba(0,228,102,0.75)";
+    ctx.shadowBlur = 16;
+    ctx.fillText(title, W/2, py + 72);
+
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "rgba(217,255,239,0.8)";
+    ctx.font = "15px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillText(detail, W/2, py + 118);
+    ctx.fillStyle = "rgba(217,255,239,0.60)";
+    ctx.font = "12px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillText("YOUR OPPONENT'S PLANS STAY HIDDEN UNTIL START", W/2, py + 154);
+    ctx.restore();
+  }
+
+  function drawGameplay(t){
+    // screenshake
+    let sx = 0, sy = 0;
+    if (settings.screenshake && state === State.GAME){
+      const s = game.impactShake;
+      if (s > 0){ sx = (Math.random()*2 - 1) * s; sy = (Math.random()*2 - 1) * s; }
+    }
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    drawPlatform();
+    drawSportScoreboard();
+    drawWalls();
+    drawBumpers();
+    drawPlanLines();
+    drawSelectionRing();
+
+    // Units
+    const unitCount = Math.max(game.team1.length, game.team2.length);
+    for (let i = 0; i < unitCount; i++){
+      if (game.team1[i]) drawUnit(game.team1[i], TEAM_P1);
+      if (game.team2[i]) drawUnit(game.team2[i], TEAM_P2);
+    }
+    drawFootballBall();
+    drawHockeyPuck();
+
+    drawHUD();
+
+    // Buttons
+    if (ui.buttons.length === 0) buildGameUI();
+    setGameUIButtonStates();
+    if (!usesPrivacyGate() || game.gate===0){
+      const mx = input.x, my = input.y;
+      for (const b of getActiveButtons()) drawButton(b, mx, my);
+    }
+
+    ctx.restore();
+
+    drawGateOverlay();
+  }
+
+  // ============================================================
+  // Transition overlay
+  // ============================================================
+  function updateTransition(dt){
+    if (!transition.active) return;
+
+    transition.t += dt * 1000;
+    const p = clamp(transition.t / transition.dur, 0, 1);
+
+    if (p >= 0.5 && state !== transition.to){
+      state = transition.to;
+      ui.buttons = [];
+      if (state === State.MENU) buildMenuUI();
+      if (state === State.SETUP) buildSetupUI();
+      if (state === State.SETTINGS) buildSettingsUI();
+      if (state === State.CREDITS) buildCreditsUI();
+      if (state === State.GAME) { paused = false; ui.buttons = []; }
+      if (state === State.WIN) buildWinUI();
+    }
+    if (p >= 1){
+      transition.active = false;
+      transition.t = 0;
+    }
+  }
+
+  function drawTransitionOverlay(){
+    if (!transition.active) return;
+    const p = clamp(transition.t / transition.dur, 0, 1);
+    const a = 1 - Math.abs(0.5 - p) * 2;
+    const eased = smoothstep(a);
+
+    ctx.save();
+    ctx.globalAlpha = 0.9 * eased;
+    ctx.fillStyle = "rgba(0,0,0,0.75)";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalAlpha = 0.75 * eased;
+    ctx.strokeStyle = "rgba(0,228,102,0.6)";
+    ctx.lineWidth = 2;
+    ctx.shadowColor = "rgba(0,228,102,0.8)";
+    ctx.shadowBlur = 22;
+
+    const y = lerp(-40, H + 40, p);
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawBloomPass(){
+    if (!PERF.bloomEnabled) return;
+    if (!bloomCtx || W <= 0 || H <= 0) return;
+
+    // Snapshot the current frame, then reproject with blur + screen blending.
+    bloomCtx.setTransform(1, 0, 0, 1, 0, 0);
+    bloomCtx.clearRect(0, 0, W, H);
+    bloomCtx.drawImage(canvas, 0, 0, W, H);
+
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+    const prevFilter = ctx.filter;
+    ctx.filter = "blur(9px) saturate(190%)";
+    ctx.globalAlpha = 0.26;
+    ctx.drawImage(bloomCanvas, 0, 0, W, H);
+    ctx.filter = "blur(4px)";
+    ctx.globalAlpha = 0.18;
+    ctx.drawImage(bloomCanvas, 0, 0, W, H);
+    ctx.filter = prevFilter;
+    ctx.restore();
+  }
+
+  // ============================================================
+  // Screens
+  // ============================================================
+  function drawMenu(t){
+    drawNeonGrid(t);
+    drawTitle(Math.floor(H * 0.20), "NEON KNOCKOUT");
+
+    const mx = input.x, my = input.y;
+    for (const b of getActiveButtons()) drawButton(b, mx, my);
+
+    // Main menu hint removed per UI request for cleaner presentation.
+  }
+
+  function drawSetup(t){
+    drawNeonGrid(t);
+    drawTitle(Math.floor(H * 0.18), "CUSTOM GAME");
+
+    const { panelW, panelH, px, py, viewX, viewY, viewW, viewH } = getSetupLayout();
+    drawPanel(px, py, panelW, panelH);
+
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    const stageText = (isFootballMode() || isCurlingMode() || isHockeyMode())
+      ? "FIELD"
+      : (config.stage==="WALLS") ? "WALLS" : (config.stage==="BUMPER3") ? "BUMP" : (config.stage==="CIRCLE") ? "CIRCLE" : "CLASSIC";
+    const seriesText = (config.series==="BO6") ? "BO6" : (config.series==="BO9") ? "BO9" : "BO3";
+    const playerText = isTwoPlayerMode() ? "TWO PLAYER" : "ONE PLAYER";
+    const gameText = isFootballMode() ? "FOOTBALL" : isCurlingMode() ? "CURLING" : isHockeyMode() ? "HOCKEY" : "KNOCKOUT";
+    const diffText = isSinglePlayerMode() ? ` / ${config.difficulty}` : "";
+    const modeText = `${playerText} / ${gameText}${diffText}`;
+
+    const statGap = 10;
+    const statW = (viewW - statGap*2) / 3;
+    const statH = 40;
+    const statY = py + 58;
+    const cards = [
+      { label: "MODE", value: modeText },
+      { label: "STAGE", value: stageText },
+      { label: "SERIES", value: seriesText }
+    ];
+    for (let i = 0; i < cards.length; i++){
+      const sx = viewX + i * (statW + statGap);
+      const card = cards[i];
+
+      roundRect(ctx, sx, statY, statW, statH, 9);
+      ctx.fillStyle = "rgba(0,0,0,0.36)";
+      ctx.strokeStyle = "rgba(0,228,102,0.22)";
+      ctx.lineWidth = 1.5;
+      ctx.fill();
+      ctx.stroke();
+
+      const tx = sx + statW * 0.5;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "rgba(0,228,102,0.58)";
+      ctx.font = `11px ${FONT}`;
+      ctx.fillText(card.label, tx, statY + 8);
+      ctx.fillStyle = "rgba(217,255,239,0.92)";
+      ctx.font = `12px ${FONT}`;
+      ctx.fillText(card.value, tx, statY + 22);
+    }
+    ctx.restore();
+
+    if (setupScrollMax > 0){
+      const barX = viewX + viewW + 6;
+      const barY = viewY - 6;
+      const barH = viewH + 12;
+      const thumbH = Math.max(34, barH * (barH / (barH + setupScrollMax)));
+      const tt = (setupScrollY / setupScrollMax);
+      const thumbY = barY + (barH - thumbH) * tt;
+
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = "rgba(0,228,102,0.12)";
+      ctx.fillRect(barX, barY, 6, barH);
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = "rgba(0,228,102,0.35)";
+      ctx.fillRect(barX, thumbY, 6, thumbH);
+      ctx.restore();
+    }
+
+        // Buttons (scroll area clipped + footer always visible)
+    const mx = input.x, my = input.y;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(viewX, viewY, viewW, viewH);
+    ctx.clip();
+    for (const b of getActiveButtons()){
+      if (b.id === "setup_back" || b.id === "setup_begin") continue;
+      drawButton(b, mx, my);
+    }
+    ctx.restore();
+
+    for (const b of getActiveButtons()){
+      if (b.id === "setup_back" || b.id === "setup_begin"){
+        drawButton(b, mx, my);
+      }
+    }
+
+    ctx.save();
+    ctx.fillStyle = "rgba(0,228,102,0.45)";
+    ctx.font = `12px ${FONT}`;
+    ctx.textAlign = "center";
+    ctx.fillText("ESC / BACK TO RETURN", W/2, py + panelH + 24);
+    ctx.restore();
+  }
+
+  function drawSettings(t){
+    drawNeonGrid(t);
+    drawTitle(Math.floor(H * 0.18), "SETTINGS");
+
+    const panelW = Math.min(560, Math.floor(W * 0.72));
+    const panelH = 250;
+    const px = Math.floor(W/2 - panelW/2);
+    const py = Math.floor(H * 0.30);
+    drawPanel(px, py, panelW, panelH);
+
+    ctx.save();
+    ctx.fillStyle = COL_TEXT_DIM;
+    ctx.font = "13px ui-monospace, Menlo, Consolas, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("TOGGLES APPLY IMMEDIATELY (SESSION ONLY)", px + 18, py + 16);
+    ctx.restore();
+
+    const rowX = px + 22;
+    let rowY = py + 70;
+    const r1 = drawToggleRow(rowX, rowY, "SOUND", settings.sound); rowY += 56;
+    const r2 = drawToggleRow(rowX, rowY, "SCANLINES", settings.scanlines); rowY += 56;
+    const r3 = drawToggleRow(rowX, rowY, "SCREEN SHAKE", settings.screenshake);
+
+    if (input.justUp){
+      const mx = input.x, my = input.y;
+      if (pointInRect(mx, my, r1)){ settings.sound = !settings.sound; clickSound(); }
+      else if (pointInRect(mx, my, r2)){ settings.scanlines = !settings.scanlines; clickSound(); }
+      else if (pointInRect(mx, my, r3)){ settings.screenshake = !settings.screenshake; clickSound(); }
+    }
+
+    const mx = input.x, my = input.y;
+    for (const b of getActiveButtons()) drawButton(b, mx, my);
+
+    drawFooterHint("ESC TO GO BACK");
+    input.justUp = false;
+    input.justDown = false;
+  }
+
+  function drawCredits(t){
+    drawNeonGrid(t);
+    drawTitle(Math.floor(H * 0.18), "CREDIT / HELP");
+
+    const { panelW, panelH, px, py, viewX, viewY, viewW, viewH } = getCreditsLayout();
+    drawPanel(px, py, panelW, panelH);
+
+    const textFont = "13px ui-monospace, Menlo, Consolas, monospace";
+    const titleFont = "15px ui-monospace, Menlo, Consolas, monospace";
+    const sections = [
+      { title: "ABOUT", items: [
+        "Neon Knockout is a single-file HTML5 canvas game.",
+        "No external assets or libraries are required."
+      ]},
+      { title: "MODES", items: [
+        "One Player: vs AI with easy, normal, or hard difficulty.",
+        "Two Player: local pass-and-play.",
+        "Knockout: classic, bumpers, walls, or circle stage.",
+        "Football: 3v3, carry ball into the opponent end zone.",
+        "Curling: four shots each, rings score 10, 8, 7, 5.",
+        "Hockey: hit the puck into the opponent goal."
+      ]},
+      { title: "HOW TO PLAY", items: [
+        "Tap or click your unit, then tap or click destination.",
+        "Press Start to resolve movement.",
+        "In two player, Start P1 then pass device and Start P2.",
+        "Use pause button or ESC to pause.",
+        "Win by knockouts or by scoring objectives in sport modes."
+      ]},
+      { title: "TIP", items: [
+        "Use custom game for mode, stage, series, and speed options."
+      ]}
+    ];
+
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+
+    ctx.fillStyle = COL_TEXT;
+    ctx.font = titleFont;
+    ctx.fillText("NEON KNOCKOUT HELP", viewX, py + 22);
+    ctx.fillStyle = "rgba(0,228,102,0.58)";
+    ctx.font = "12px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillText("SCROLL OR SWIPE FOR MORE", viewX, py + 44);
+
+    const measureLines = (text, maxWidth) => {
+      const words = String(text).split(/\s+/);
+      const out = [];
+      let line = "";
+      for (const w of words){
+        const test = line ? `${line} ${w}` : w;
+        if (ctx.measureText(test).width > maxWidth && line){
+          out.push(line);
+          line = w;
+        } else {
+          line = test;
+        }
+      }
+      if (line) out.push(line);
+      return out.length ? out : [""];
+    };
+
+    const maxTextW = viewW - 30;
+    const bulletTextW = maxTextW - 16;
+    const lineH = 18;
+
+    ctx.font = textFont;
+    let contentH = 10;
+    for (const sec of sections){
+      contentH += 22;
+      for (const item of sec.items){
+        const wrappedCount = measureLines(item, bulletTextW).length;
+        contentH += wrappedCount * lineH;
+      }
+      contentH += 8;
+    }
+    creditsScrollMax = Math.max(0, contentH - viewH);
+    creditsScrollY = clamp(creditsScrollY, 0, creditsScrollMax);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(viewX, viewY, viewW, viewH);
+    ctx.clip();
+
+    let y = viewY + 10 - creditsScrollY;
+    for (const sec of sections){
+      ctx.fillStyle = COL_TEXT;
+      ctx.font = titleFont;
+      ctx.fillText(sec.title, viewX, y);
+      y += 22;
+
+      ctx.fillStyle = "rgba(217,255,239,0.82)";
+      ctx.font = textFont;
+      for (const item of sec.items){
+        const lines = measureLines(item, bulletTextW);
+        for (let i = 0; i < lines.length; i++){
+          const prefix = (i === 0) ? "- " : "  ";
+          ctx.fillText(prefix + lines[i], viewX + 8, y);
+          y += lineH;
+        }
+      }
+      y += 8;
+    }
+    ctx.restore();
+
+    if (creditsScrollMax > 0){
+      const barX = viewX + viewW + 6;
+      const barY = viewY - 2;
+      const barH = viewH + 4;
+      const thumbH = Math.max(30, barH * (barH / (barH + creditsScrollMax)));
+      const tt = creditsScrollY / creditsScrollMax;
+      const thumbY = barY + (barH - thumbH) * tt;
+
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = "rgba(0,228,102,0.12)";
+      ctx.fillRect(barX, barY, 6, barH);
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = "rgba(0,228,102,0.40)";
+      ctx.fillRect(barX, thumbY, 6, thumbH);
+    }
+    ctx.restore();
+
+    const mx = input.x, my = input.y;
+    for (const b of getActiveButtons()) drawButton(b, mx, my);
+
+    drawFooterHint("ESC TO GO BACK");
+  }
+
+  function drawPause(t){
+    drawNeonGrid(t);
+    drawGameplay(t);
+
+    // dim overlay
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.70)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+
+    // bordered pause panel
+    const panelW = Math.min(560, Math.floor(W * 0.78));
+    const panelH = 412;
+    const px = Math.floor(W/2 - panelW/2);
+    const py = Math.floor(H/2 - panelH/2);
+
+    drawPanel(px, py, panelW, panelH);
+
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "800 44px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillStyle = COL_NEON;
+    ctx.shadowColor = "rgba(0,228,102,0.75)";
+    ctx.shadowBlur = 18;
+    ctx.fillText("PAUSED", W/2, py + 64);
+    ctx.restore();
+
+    if (!ui.buttons || ui.buttons.length === 0) buildPauseUI();
+const mx = input.x, my = input.y;
+    for (const b of getActiveButtons()) drawButton(b, mx, my);
+
+    ctx.save();
+    ctx.fillStyle = "rgba(0,228,102,0.60)";
+    ctx.font = `12px ${FONT}`;
+    ctx.textAlign = "center";
+    ctx.fillText("ESC TO RESUME", W/2, py + panelH - 22);
+    ctx.restore();
+  }
+
+  function drawWin(t){
+    drawNeonGrid(t);
+
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "800 52px ui-monospace, Menlo, Consolas, monospace";
+    ctx.shadowColor = "rgba(0,228,102,0.8)";
+    ctx.shadowBlur = 20;
+
+    const sideLabel = isTwoPlayerMode() ? "PLAYER 2" : "AI";
+    const winnerKey = game.seriesOver ? game.seriesWinner : game.winner;
+    const msg = (winnerKey === "player") ? "PLAYER 1 WINS" : `${sideLabel} WINS`;
+    ctx.fillStyle = COL_NEON;
+    ctx.fillText(msg, W/2, Math.floor(H*0.32));
+
+    ctx.shadowBlur = 0;
+    const sideScoreLabel = isTwoPlayerMode() ? "P2" : "AI";
+    ctx.font = "18px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillStyle = "rgba(217,255,239,0.7)";
+    ctx.fillText(`P1 ${game.playerWins} / ${game.aiWins} ${sideScoreLabel}`, W/2, Math.floor(H*0.32) + 56);
+    ctx.restore();
+
+    if (ui.buttons.length === 0) buildWinUI();
+    const mx = input.x, my = input.y;
+    for (const b of getActiveButtons()) drawButton(b, mx, my);
+  }
+
+  // ============================================================
+  // Main loop (60 FPS)
+  // ============================================================
+  let lastT = now();
+  function frame(){
+    const t = timeSec();
+    const tNow = now();
+    const dt = clamp((tNow - lastT) / 1000, 0, 0.033);
+  if (fatalErrorMsg){
+    drawFatalError();
+    requestAnimationFrame(frame);
+    return;
+  }
+    lastT = tNow;
+
+    updateTransition(dt);
+
+    // Ensure UI
+    if (state === State.MENU && ui.buttons.length === 0 && !transition.active) buildMenuUI();
+    if (state === State.SETUP && ui.buttons.length === 0 && !transition.active) buildSetupUI();
+    if (state === State.SETTINGS && ui.buttons.length === 0 && !transition.active) buildSettingsUI();
+    if (state === State.CREDITS && ui.buttons.length === 0 && !transition.active) buildCreditsUI();
+
+    if (state === State.GAME){
+      if (!paused){
+        updateGameplay(dt);
+      }
+    }
+
+    // Render
+    if (state === State.MENU) drawMenu(t);
+    else if (state === State.SETUP) drawSetup(t);
+    else if (state === State.SETTINGS) drawSettings(t);
+    else if (state === State.CREDITS) drawCredits(t);
+    else if (state === State.GAME) { drawNeonGrid(t); drawGameplay(t); }
+    else if (state === State.PAUSE) drawPause(t);
+    else if (state === State.WIN) drawWin(t);
+    else { drawNeonGrid(t); }
+
+    drawTransitionOverlay();
+    drawBloomPass();
+    drawScanlines(t);
+
+    input.justDown = false;
+    input.justUp = false;
+
+    requestAnimationFrame(frame);
+  }
+
+  // ============================================================
+  // Boot
+  // ============================================================
+  let resizeReflowTimer = null;
+  window.addEventListener("resize", () => {
+    if (resizeReflowTimer) clearTimeout(resizeReflowTimer);
+    resizeReflowTimer = setTimeout(() => {
+      resizeReflowTimer = null;
+      if (transition.active) return;
+
+      if (state === State.GAME || state === State.PAUSE){
+        const wasPaused = (state === State.PAUSE || paused);
+        reflowMatchLayoutOnResize();
+        if (wasPaused){
+          paused = true;
+          state = State.PAUSE;
+          buildPauseUI();
+        } else {
+          paused = false;
+          state = State.GAME;
+          ui.buttons = [];
+        }
+        return;
+      }
+
+      if (state === State.SETUP){ buildSetupUI(); return; }
+      if (state === State.MENU){ buildMenuUI(); return; }
+      if (state === State.SETTINGS){ buildSettingsUI(); return; }
+      if (state === State.CREDITS){ buildCreditsUI(); return; }
+      if (state === State.WIN){ buildWinUI(); }
+    }, 120);
+  }, { passive: true });
+
+  resetMatch();
+  buildMenuUI();
+  requestAnimationFrame(frame);
+
+  
+  // __nk_setup_wheel
+  window.addEventListener("wheel", (e)=>{
+    if (state === State.SETUP){
+      setupScrollY = clamp(setupScrollY + e.deltaY * 0.9, 0, setupScrollMax);
+      buildSetupUI();
+      e.preventDefault();
+    } else if (state === State.CREDITS){
+      creditsScrollY = clamp(creditsScrollY + e.deltaY * 0.9, 0, creditsScrollMax);
+      e.preventDefault();
+    }
+  }, { passive:false });
+window.addEventListener("contextmenu", (e) => e.preventDefault());
+
+})();
+
+
+
+  function wrapText(ctx, text, x, y, maxWidth, lineHeight){
+    const words = String(text).split(/\s+/);
+    let line = '';
+    for (let n=0;n<words.length;n++){
+      const testLine = line + words[n] + ' ';
+      const w = ctx.measureText(testLine).width;
+      if (w > maxWidth && n>0){
+        ctx.fillText(line, x, y);
+        line = words[n] + ' ';
+        y += lineHeight;
+      } else {
+        line = testLine;
+      }
+    }
+    ctx.fillText(line, x, y);
+  }
+</script>
+</body>
+</html>
